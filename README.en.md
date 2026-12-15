@@ -51,8 +51,8 @@ The reply carries a session ID, the working directory and how to follow up:
 
 Then pick either path:
 
-- **Stay in the chat**: pass the session ID to `get_agent_task` to read status, elapsed time, recent actions, changed files and the final reply. Without a session ID it returns a summary of dispatches from the last 7 days, which helps when several tasks run in parallel.
-- **Open the panel**: `open_agent_board` opens Agent Tasks, also reachable from an `aux_pane` side view or the `global` page. Filter sessions by runner and status on the left, then switch between overview, execution log, changed files and task info on the right. Log entries expand to commands, tool calls and sub-agent activity; changed files can be previewed as UTF-8 text.
+- **Stay in the chat**: pass the session ID to `get_agent_task` to read status, elapsed time, turns, token usage, cache hit rate, output speed, recent actions, changed files and the final reply. Without a session ID it returns a summary of dispatches from the last 7 days, which helps when several tasks run in parallel.
+- **Open the panel**: `open_agent_board` opens Agent Tasks, also reachable from an `aux_pane` side view or the `global` page. Filter sessions by runner and status on the left (automatically linking both panel dispatches and CLI tasks started via chat `run_command`, including plain-text `opencode run`), then switch between overview, execution log, changed files and task info on the right. The overview shows live progress, turns & steps, context window usage, cache hit rate and output speed (`tok/s`); log entries expand to commands, tool calls and sub-agent activity; changed files can be previewed as UTF-8 text.
 
 Both entry points read the same logs. While a task is running, calling `dispatch_agent_task` again with its `sessionId` queues the new instruction for the next turn, and Codex can take it mid-turn. If the task already finished, the same session resumes, so you do not restate context. Resuming a Codex session first checks that its latest turn still matches the board's record and refuses to send when it does not, so the instruction never lands in the wrong context.
 
@@ -68,12 +68,20 @@ The server also exposes several `app_*` tools reserved for the UI; they are not 
 
 Model lists are read from your local config when the panel opens: Codex `config.toml` and `models.json`, `opencode models`, and `pi --list-models`, each cached for 60 seconds. Leaving the field empty keeps the runner's own default; the plugin never hard-codes model names. A missing runner shows as "未检测到本机 CLI" and leaves the others usable.
 
+## Self-contained progress and usage metrics
+
+No third-party progress app is required — the plugin ships its own progress and metrics stack for all three runners:
+
+- **Three-layer progress tracking**: combines native checklist/plan calculation (Codex `update_plan`, OpenCode `todowrite`), a bundled zero-dependency MCP server (`plugin/server/progress-mcp.mjs`, exposing `report_progress` and supporting OpenCode 2.x nested `execute` calls), and lightweight inline progress markers (`[progress: 45% stage note]`).
+- **Out-of-the-box global sync**: both "Auto-inject progress hint on dispatch" and "Sync global progress reporting" are enabled by default. Only existing local CLI config folders receive a managed comment block in `AGENTS.md` (plus `mcp.servers.stack_agy_progress` in `opencode.json` for OpenCode), so tasks launched directly from the terminal also report live progress; turning the toggle off cleanly removes the managed entries without touching your own config.
+- **Normalized real usage metrics**: aligns total input (including cache), cumulative tokens, cache hit rate, output speed (`tok/s`), turns & steps and cost across all three runners. OpenCode context limits are resolved by merging its built-in `models-dev` catalog in `opencode.db` with custom models in `opencode.json`.
+
 <a id="privacy"></a>
 
 ## Privacy and safety
 
 - **No uploads**: the plugin has no outbound channel. Conversation text, code and dispatch content stay on your machine.
-- **Read-only session access**: the timeline is rebuilt by parsing Codex `~/.codex/sessions`, OpenCode `~/.local/share/opencode/opencode.db`, Pi `~/.pi/agent` and Antigravity conversation records, all read-only.
+- **Minimal local access**: session timelines and usage are read strictly read-only from Codex `~/.codex/sessions`, OpenCode `~/.local/share/opencode/opencode.db`, Pi `~/.pi/agent` and Antigravity conversation records. Only when "Sync global progress reporting" is enabled does the plugin write a managed comment block to existing CLI `AGENTS.md` files (and `mcp.servers.stack_agy_progress` in `opencode.json`), which is cleanly removed if you disable the toggle.
 - **Redaction before display**: `Bearer` tokens, `api_key` / `password` / `secret` assignments, `sk-…` keys and GitHub tokens become `[redacted]` before reaching the panel or an MCP result.
 - **Local data**: settings and dispatch records live in `${PLUGIN_DATA}`, falling back to `~/.gemini/config/plugin-data/stack-agy-agent-board`. The directory is created with mode `0700`, and `settings.json` plus `dispatch.sqlite` use `0600`. Delete the folder to reset.
 - **Weigh auto-approval first**: the default permission mode lets runners edit files and run commands in the workspace without interactive prompts. When unsure, switch to "严格模式" in settings and rely on each CLI's own confirmation flow.
@@ -126,6 +134,7 @@ There is no separate package-manager declaration, so npm commands are the suppor
 | --- | --- |
 | Plugin manifest | `plugin/plugin.json` (display name 代理任务, version 0.1.0) |
 | MCP server | `plugin/mcp_config.json` → `bin/run-node.sh server/index.mjs --data-dir=${PLUGIN_DATA}` |
+| Built-in progress MCP | `plugin/server/progress-mcp.mjs` (zero-dependency stdio MCP exposing `report_progress`) |
 | Panel frontend | `plugin/dist/app.html`, a single HTML file built from `web/` |
 | Settings and dispatch records | `settings.json` and `dispatch.sqlite` in `${PLUGIN_DATA}` |
 | Session sources | Codex `~/.codex/sessions`; OpenCode `~/.local/share/opencode/opencode.db`; Pi `~/.pi/agent` |

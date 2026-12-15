@@ -51,8 +51,8 @@
 
 接下来二选一：
 
-- **继续用对话查**：把会话 ID 交给 `get_agent_task`，得到状态、耗时、最近动作、改动文件和最终回复；不传会话 ID 时返回最近 7 天的派发摘要，适合同时盯着几个任务。
-- **打开面板看**：`open_agent_board` 打开「代理任务」，或在侧栏 `aux_pane` / 整页 `global` 入口进入。左侧按执行器和状态筛选会话，右侧在概览、执行日志、改动文件、任务信息之间切换；日志条目可展开命令、工具调用、子代理活动，改动文件可按 UTF-8 文本预览。
+- **继续用对话查**：把会话 ID 交给 `get_agent_task`，得到状态、耗时、轮次、Token 与缓存命中率、输出速率、最近动作、改动文件和最终回复；不传会话 ID 时返回最近 7 天的派发摘要，适合同时盯着几个任务。
+- **打开面板看**：`open_agent_board` 打开「代理任务」，或在侧栏 `aux_pane` / 整页 `global` 入口进入。左侧按执行器和状态筛选会话（自动关联面板派发与对话终端 `run_command` 发起的任务，含纯文本模式 `opencode run`），右侧在概览、执行日志、改动文件、任务信息之间切换；概览实时展示任务进度、轮次与步骤、上下文占比、缓存命中率与输出速率（`tok/s`），日志条目可展开命令、工具调用、子代理活动，改动文件可按 UTF-8 文本预览。
 
 两种入口读的是同一份日志。任务没跑完时，`dispatch_agent_task` 继续传入 `sessionId` 会把新指令排到下一轮；Codex 还能在本轮补充。任务已结束则续同一会话，不用重述上下文。Codex 的续轮会核对它当前最后一轮是否与看板记录一致，不一致时拒绝发送，以免接错上下文。
 
@@ -68,12 +68,20 @@
 
 模型下拉在打开面板时读取本机配置：Codex 的 `config.toml` 与 `models.json`、`opencode models`、`pi --list-models`，每 60 秒内复用缓存。留空就沿用该执行器自己的默认模型，插件不写死模型名。执行器没装会在面板里标成「未检测到本机 CLI」，其余执行器照常可用。
 
+## 零外部依赖的进度与用量监控
+
+无需安装第三方进度软件，插件内置完整的三端进度与用量体系：
+
+- **三层自研进度上报**：同时支持原生计划/待办自动折算（Codex `update_plan`、OpenCode `todowrite`）、内置零依赖 MCP（`plugin/server/progress-mcp.mjs`，暴露 `report_progress` 工具，完整兼容 OpenCode 2.x 的 `execute` 嵌套调用），以及轻量文本进度标记（`[progress: 45% 阶段说明]`）。
+- **开箱即用的全局同步**：设置中默认开启「派发自动注入进度提示」与「全局同步进度上报」。启动或切换开关时，仅对本机已存在的 CLI 配置目录以受控注释块同步 `AGENTS.md`（并为 OpenCode 注册内置 `stack_agy_progress` MCP），让终端直跑的 CLI 任务也能实时显示进度条；关闭开关即精准移除，保留原有配置不变。
+- **统一口径的真实用量**：三端对齐总输入（含缓存）、累计 Token、缓存命中率、输出速率（`tok/s`）、轮次与步骤及费用；OpenCode 自动合并 `opencode.db` 内置 `models-dev` 目录与自定义 `opencode.json` 获取上下文窗口上限。
+
 <a id="privacy"></a>
 
 ## 隐私与安全
 
 - **不联网**：插件本身没有上传通道，会话正文、代码和派单内容都留在本机。
-- **只读读取本机会话**：只读解析 Codex 的 `~/.codex/sessions`、OpenCode 的 `~/.local/share/opencode/opencode.db`、Pi 的 `~/.pi/agent`，以及 Antigravity 的会话记录，用来还原时间线。
+- **最小化本地读写**：会话时间线与用量均以只读方式解析 Codex `~/.codex/sessions`、OpenCode `~/.local/share/opencode/opencode.db`、Pi `~/.pi/agent` 及 Antigravity 对话记录；仅在开启「全局同步进度上报」时，向已存在的 CLI 配置目录写入受控进度注释块（及 OpenCode `opencode.json` 中的 `mcp.servers.stack_agy_progress`），关闭开关即可自动清理。
 - **展示前脱敏**：`Bearer` 令牌、`api_key` / `password` / `secret` 一类赋值、`sk-…` 与 GitHub 令牌在输出到面板或 MCP 结果前会被替换为 `[redacted]`。
 - **本地数据**：设置与派单记录写在 `${PLUGIN_DATA}`，未注入该变量时回退到 `~/.gemini/config/plugin-data/stack-agy-agent-board`；`settings.json` 与 `dispatch.sqlite` 权限为 `0600`，目录为 `0700`。删除这个目录即可重置。
 - **自动批准要先想清楚**：默认权限策略会让执行器在工作区里非交互地改文件、跑命令。不确定时在设置页切到「严格模式」，改用各 CLI 自己的确认流程。
@@ -126,6 +134,7 @@ npm test
 | --- | --- |
 | 插件清单 | `plugin/plugin.json`（显示名「代理任务」，版本 0.1.0） |
 | MCP Server | `plugin/mcp_config.json` → `bin/run-node.sh server/index.mjs --data-dir=${PLUGIN_DATA}` |
+| 内置进度 MCP | `plugin/server/progress-mcp.mjs`（零外部依赖，暴露 `report_progress` 工具） |
 | 面板前端 | `plugin/dist/app.html`，由 `web/` 构建出的单文件 HTML |
 | 设置与派单记录 | `${PLUGIN_DATA}` 下的 `settings.json` 与 `dispatch.sqlite` |
 | 会话来源 | Codex `~/.codex/sessions`；OpenCode `~/.local/share/opencode/opencode.db`；Pi `~/.pi/agent` |
