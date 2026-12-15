@@ -658,7 +658,9 @@ input[type=checkbox] { accent-color: var(--accent); }
 .settings-label h3 { font-size: 13px; font-weight: 600; }
 .settings-label p { color: var(--muted); font-size: 12px; line-height: 1.55; margin-top: 2px; }
 .global-sync-status { margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.5; }
-.settings-row .cselect-trigger { flex: none; width: 138px; min-height: 32px; color: var(--ink); }
+.settings-row .cselect-trigger { flex: none; width: 188px; min-height: 32px; color: var(--ink); white-space: nowrap; }
+.settings-row .cselect-trigger > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.settings-row .cselect-trigger svg { flex: none; }
 .settings-row .cselect-trigger:is(:hover,[data-state=open]) { color: var(--accent); }
 .settings-mcp-row { align-items: flex-start; }
 .settings-mcp-row > svg { margin-top: 2px; }
@@ -669,7 +671,7 @@ input[type=checkbox] { accent-color: var(--accent); }
 
 @media (max-width: 480px) {
   .settings-row { gap: 8px; padding: 12px; }
-  .settings-row .cselect-trigger { width: 108px; }
+  .settings-row .cselect-trigger { width: 140px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
