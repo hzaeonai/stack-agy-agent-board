@@ -6,6 +6,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { previewSessionFile, previewWorkspaceFile } from './file-preview.mjs';
 import { scanWorkspaceFiles } from './workspace-files.mjs';
+import { calcChecklistProgress, extractTextProgress } from './progress.mjs';
 
 export const PREVIEW_CHARS = 600;
 export const FULL_CHARS = 200_000;
@@ -95,9 +96,28 @@ export function classifySource(meta) {
 }
 
 // ---------- 条目归一化 ----------
+function isNamedTool(tool, name) {
+  const s = String(tool || '').toLowerCase();
+  return s === name || s.endsWith(name) || s.endsWith(`__${name}`) || s.endsWith(`/${name}`) || s.endsWith(`.${name}`);
+}
+
+function planItemsOf(value) {
+  if (!value || typeof value !== 'object') return null;
+  for (const key of ['plan', 'todos', 'items']) {
+    if (Array.isArray(value[key])) return value[key];
+  }
+  return null;
+}
+
 /** 把一条 item_completed 的 item 转成看板时间线条目；full 为详情全文。 */
 export function normalizeItem(item) {
   const t = item?.type;
+  const toolName = String(item?.tool || item?.name || '');
+  const failed = item?.status === 'failed' || Boolean(item?.result?.isError) || Boolean(item?.error);
+  if (t !== 'McpToolCall' && (isNamedTool(toolName, 'update_plan') || isNamedTool(toolName, 'todowrite'))) {
+    const percent = failed ? null : calcChecklistProgress(planItemsOf(item?.arguments ?? item?.input ?? item));
+    if (percent !== null) return { kind: 'progress', percent, title: `${percent}%`, full: '' };
+  }
   switch (t) {
     case 'UserMessage': {
       const text = textOf(item.content);
@@ -120,11 +140,18 @@ export function normalizeItem(item) {
       };
     }
     case 'McpToolCall': {
-      if (item.server === 'pacer_progress' && item.tool === 'report_progress' && !item.result?.isError && item.status === 'completed') {
-        const percent = item.arguments?.percent;
-        if (Number.isInteger(percent) && percent >= 0 && percent <= 100) {
-          return { kind: 'progress', percent, title: percent + '%', full: '' };
+      if (!failed && (isNamedTool(toolName, 'report_progress') || isNamedTool(toolName, 'reportprogress'))) {
+        const rawPercent = item.arguments?.percent;
+        const percent = Number(rawPercent);
+        if (rawPercent !== '' && rawPercent != null && Number.isFinite(percent) && percent >= 0 && percent <= 100) {
+          const rounded = Math.round(percent);
+          const stage = typeof item.arguments?.stage === 'string' ? item.arguments.stage.trim() : '';
+          return { kind: 'progress', percent: rounded, title: stage ? `${rounded}% · ${stage}` : `${rounded}%`, full: '' };
         }
+      }
+      if (!failed && (isNamedTool(toolName, 'update_plan') || isNamedTool(toolName, 'todowrite'))) {
+        const percent = calcChecklistProgress(planItemsOf(item.arguments));
+        if (percent !== null) return { kind: 'progress', percent, title: `${percent}%`, full: '' };
       }
       const res = item.result || {};
       const isError = Boolean(res.isError) || item.status === 'failed';
@@ -156,6 +183,13 @@ export function normalizeItem(item) {
       };
     case 'ContextCompaction':
       return { kind: 'compaction', title: '', full: '' };
+    case 'PlanUpdate':
+    case 'plan_update':
+    case 'TodoList': {
+      const percent = calcChecklistProgress(planItemsOf(item));
+      if (percent !== null) return { kind: 'progress', percent, title: `${percent}%`, full: '' };
+      return null;
+    }
     default:
       return null;
   }
@@ -266,6 +300,11 @@ export function applyRecord(state, rec) {
     recordCompaction(state, ts, p.turn_id, 'rollout');
     return;
   }
+  if (rec.type === 'plan_update' || rec.type === 'PlanUpdate') {
+    const percent = calcChecklistProgress(planItemsOf(p));
+    if (percent !== null) state.progress = percent;
+    return;
+  }
   if (rec.type !== 'event_msg') return;
   switch (p.type) {
     case 'task_started': {
@@ -311,6 +350,15 @@ export function applyRecord(state, rec) {
       recordCompaction(state, ts, p.turn_id, 'event');
       return;
     }
+    case 'plan_update': {
+      const percent = calcChecklistProgress(planItemsOf(p));
+      if (percent !== null) {
+        const current = !p.turn_id || !state.turns.length || p.turn_id === state.turns.at(-1).id;
+        if (current) state.progress = percent;
+        pushItem(state, ts, p.turn_id, { kind: 'progress', percent, title: `${percent}%`, full: '' });
+      }
+      return;
+    }
     case 'error': {
       pushItem(state, ts, p.turn_id, { kind: 'error', title: clip(displayText(p.message || 'error'), 200), status: 'failed', full: displayText(p.message) });
       return;
@@ -333,6 +381,11 @@ export function applyRecord(state, rec) {
       if (item.type === 'SubAgentActivity' && item.agent_thread_id) {
         const child=item.agent_thread_id;
         state.agentEvents.set(child,{child,title:item.agent_path || '',state:item.kind || '',note:''});
+      }
+      if (item.type === 'AgentMessage') {
+        const hit = extractTextProgress(textOf(item.content));
+        const current = !p.turn_id || !state.turns.length || p.turn_id === state.turns.at(-1).id;
+        if (hit && current) state.progress = hit.percent;
       }
       if (item.type === 'CollabAgentToolCall' && item.status === 'completed') {
         for (const child of item.receiver_thread_ids || []) {

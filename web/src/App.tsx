@@ -621,13 +621,15 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
 }
 
 // ---------- 设置 ----------
-function SettingsPage({ settings, runners, hostedPane, t, onChange, onBack }: {
+function SettingsPage({ settings, runners, progressMcpPath, hostedPane, t, onChange, onBack, notify }: {
   settings: Settings | null;
   runners: RunnerInfo[];
+  progressMcpPath: string;
   hostedPane: boolean;
   t: T;
   onChange: (patch: Partial<Settings>) => void;
   onBack: () => void;
+  notify: (s: string) => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const pollOptions = settings && !POLL_OPTIONS.includes(settings.pollSec)
@@ -683,6 +685,31 @@ function SettingsPage({ settings, runners, hostedPane, t, onChange, onBack }: {
             <Select label={t('permissionMode')} value={settings.permissionMode} onChange={v => onChange({ permissionMode: v as PermissionMode })}
               options={[{ value: 'auto', label: t('permAuto') }, { value: 'strict', label: t('permStrict') }]} />
           </div>
+          <div className="settings-row">
+            <Activity size={17} aria-hidden="true" />
+            <div className="settings-label">
+              <h3>{t('injectProgressHint')}</h3>
+              <p>{t('injectProgressHintHelp')}</p>
+            </div>
+            <Toggle.Root className="switch" checked={settings.injectProgressHint}
+              onCheckedChange={v => onChange({ injectProgressHint: v })} aria-label={t('injectProgressHint')}>
+              <Toggle.Thumb />
+            </Toggle.Root>
+          </div>
+          <div className="settings-row settings-mcp-row">
+            <Terminal size={17} aria-hidden="true" />
+            <div className="settings-label">
+              <h3>{t('progressMcpTitle')}</h3>
+              <p>{t('progressMcpHelp')}</p>
+              <div className="mcp-snippet">
+                <code>{`node ${progressMcpPath || '<progress-mcp.mjs>'}`}</code>
+                <button type="button" className="btn small" onClick={async () => notify((await copyText(`node ${progressMcpPath}`)) ? t('copied') : t('copyFail'))}
+                  disabled={!progressMcpPath}>
+                  <Copy size={12} />{t('copy')}
+                </button>
+              </div>
+            </div>
+          </div>
           {runners.length > 0 && <div className="settings-row runner-status-row">
             <Terminal size={17} aria-hidden="true" />
             <div className="settings-label">
@@ -710,6 +737,7 @@ export function UI({ app, initial }: Props) {
   const [days, setDays] = useState(3);
   const [runnerFilter, setRunnerFilter] = useState<RunnerFilter>('all');
   const [runners, setRunners] = useState<RunnerInfo[]>([]);
+  const [progressMcpPath, setProgressMcpPath] = useState('');
   const [defaultCwd, setDefaultCwd] = useState('');
   const [query, setQuery] = useState('');
   const [sessions, setSessions] = useState<SessionSummary[] | null>(null);
@@ -754,16 +782,17 @@ export function UI({ app, initial }: Props) {
   useEffect(() => {
     void (async () => {
       try {
-        const st = await callTool<{ settings: Settings; lang?: string; runners?: RunnerInfo[]; defaultCwd?: string }>(app, 'app_get_state');
+        const st = await callTool<{ settings: Settings; lang?: string; runners?: RunnerInfo[]; defaultCwd?: string; progressMcpPath?: string }>(app, 'app_get_state');
         setSettings(st.settings);
         if (st.lang) setServerLang(st.lang);
         if (st.runners) setRunners(st.runners);
         if (st.defaultCwd) setDefaultCwd(st.defaultCwd);
+        if (st.progressMcpPath) setProgressMcpPath(st.progressMcpPath);
         setDays(st.settings.days);
 
       } catch (e) {
         setError(errText(e));
-        setSettings({ version: 1, language: 'auto', days: 3, pollSec: 3, defaultRunner: 'codex', permissionMode: 'auto' });
+        setSettings({ version: 1, language: 'auto', days: 3, pollSec: 3, defaultRunner: 'codex', permissionMode: 'auto', injectProgressHint: true });
       }
     })();
   }, [app]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -894,7 +923,8 @@ export function UI({ app, initial }: Props) {
           <div className="split">{list}<section className="pane">{view}</section></div>
         )}
       </div>
-      {activePage === 'settings' && <SettingsPage settings={settings} runners={runners} hostedPane={hostedPane} t={t} onChange={patch => void saveSettings(patch)}
+      {activePage === 'settings' && <SettingsPage settings={settings} runners={runners} progressMcpPath={progressMcpPath} hostedPane={hostedPane} t={t} notify={notify}
+        onChange={patch => void saveSettings(patch)}
         onBack={() => {
           returningFromSettings.current = true;
           setActivePage('tasks');

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { taskTitle } from './codex-sessions.mjs';
+import { appendProgressHint } from './progress.mjs';
 import { isValidRunner } from './runners/registry.mjs';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -22,7 +23,7 @@ function parseOptions(raw) {
   try { return JSON.parse(raw); } catch { return {}; }
 }
 
-export function createControls({ dataDir, runners, external, defaultCwd = process.cwd(), interval = 3000 }) {
+export function createControls({ dataDir, runners, external, defaultCwd = process.cwd(), interval = 3000, getInjectProgressHint = () => false }) {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const file = path.join(dataDir, 'dispatch.sqlite');
   const db = new DatabaseSync(file);
@@ -174,23 +175,25 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
     let id = cmd.thread;
     let sendingTurn = false;
     const options = parseOptions(cmd.options);
+    // 只在交给底层 runner 的指令上注入进度提示；commands.text 与 tasks.title 始终保留用户原文。
+    const execText = appendProgressHint(cmd.text, Boolean(getInjectProgressHint()));
     try {
       let res;
       if (cmd.action === 'new') {
         sendingTurn = true;
-        res = await drv.startThread({ cwd: cmd.cwd, mode: cmd.mode, text: cmd.text, key: cmd.key, options });
+        res = await drv.startThread({ cwd: cmd.cwd, mode: cmd.mode, text: execText, key: cmd.key, options });
         id = res.id;
         db.exec('BEGIN IMMEDIATE');
         try {
           db.prepare("UPDATE commands SET thread=?,pid=?,state='sent',turn=?,error=NULL WHERE key=?").run(id, res.pid || null, res.turn, cmd.key);
           db.prepare('INSERT OR REPLACE INTO tasks(runner,id,title,cwd,created_at) VALUES(?,?,?,?,?)').run(
-            cmd.runner, id, res.title || taskTitle(cmd.text), cmd.cwd, Date.now()
+            cmd.runner, id, taskTitle(cmd.text), cmd.cwd, Date.now()
           );
           db.exec('COMMIT');
         } catch (e) { db.exec('ROLLBACK'); throw Object.assign(e, { uncertain: true }); }
       } else {
         sendingTurn = true;
-        res = await drv.continueThread({ id, cwd: cmd.cwd, previous: cmd.previous, action: cmd.action, mode: cmd.mode, text: cmd.text, key: cmd.key, options });
+        res = await drv.continueThread({ id, cwd: cmd.cwd, previous: cmd.previous, action: cmd.action, mode: cmd.mode, text: execText, key: cmd.key, options });
         db.prepare("UPDATE commands SET pid=?,state='sent',turn=?,error=NULL WHERE key=?").run(res.pid || null, res.turn, cmd.key);
       }
       return receipt(get(cmd.key));

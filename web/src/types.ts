@@ -70,4 +70,5 @@ export type Settings = {
   pollSec: number;
   defaultRunner: RunnerId;
   permissionMode: PermissionMode;
+  injectProgressHint: boolean;
 };

@@ -105,6 +105,10 @@ const zhCN = {
   zstNote: '旧会话为压缩格式，当前 Node 不支持解压',
   runner: '执行器', allRunners: '全部', defaultRunner: '默认执行器', defaultRunnerHelp: '新建派单和 MCP 未指定执行器时的默认选择。',
   permissionMode: '权限策略', permAuto: '自动批准（工作区）', permStrict: '严格模式', permissionHelp: '自动批准沿用工作区非交互执行策略，同时尊重本机显式拒绝规则。',
+  injectProgressHint: '派发自动注入进度提示（Codex / OpenCode / Pi 通用）',
+  injectProgressHintHelp: '派发任务时仅在发给执行器的指令末尾附加 [progress: 百分比% 阶段说明] 约定；任务标题与队列草稿保留原始输入。',
+  progressMcpTitle: '内置进度 MCP（可选，零外部依赖）',
+  progressMcpHelp: '需要为其他 MCP 客户端接入进度上报时，可用下面的命令启动内置 stdio MCP Server，它只暴露 report_progress 工具。',
   runnerUnavailable: '未检测到本机 CLI', stopTask: '中止运行', taskStopped: '已发送中止信号',
   advancedOptions: '高级选项', optModel: '模型（留空使用默认）', optAgent: 'Agent（可选）', optThinking: '思考深度', optWorktree: '使用独立 Git Worktree',
   runnerStatus: '执行器检测', installed: '可用', notInstalled: '未安装'
@@ -205,6 +209,10 @@ const zhTW: Dict = {
   zstNote: '舊工作階段為壓縮格式，目前 Node 不支援解壓',
   runner: '執行器', allRunners: '全部', defaultRunner: '預設執行器', defaultRunnerHelp: '新建派單與 MCP 未指定執行器時的預設選擇。',
   permissionMode: '權限策略', permAuto: '自動批准（工作區）', permStrict: '嚴格模式', permissionHelp: '自動批准沿用工作區非互動執行策略，同時尊重本機明確拒絕規則。',
+  injectProgressHint: '派發自動注入進度提示（Codex / OpenCode / Pi 通用）',
+  injectProgressHintHelp: '派發任務時只在傳給執行器的指令末尾附加 [progress: 百分比% 階段說明] 約定；任務標題與佇列草稿保留原始輸入。',
+  progressMcpTitle: '內建進度 MCP（選用，零外部依賴）',
+  progressMcpHelp: '需要為其他 MCP 用戶端接入進度回報時，可用下列指令啟動內建 stdio MCP Server，它只提供 report_progress 工具。',
   runnerUnavailable: '未偵測到本機 CLI', stopTask: '中止執行', taskStopped: '已發送中止訊號',
   advancedOptions: '進階選項', optModel: '模型（留空使用預設）', optAgent: 'Agent（選填）', optThinking: '思考深度', optWorktree: '使用獨立 Git Worktree',
   runnerStatus: '執行器偵測', installed: '可用', notInstalled: '未安裝'
@@ -306,6 +314,10 @@ const en: Dict = {
   zstNote: 'Archived session is compressed; this Node cannot decompress it',
   runner: 'Runner', allRunners: 'All', defaultRunner: 'Default runner', defaultRunnerHelp: 'Used for new dispatches and MCP calls when no runner is specified.',
   permissionMode: 'Permissions', permAuto: 'Auto-approve (workspace)', permStrict: 'Strict', permissionHelp: 'Auto-approve workspace actions while respecting local deny rules.',
+  injectProgressHint: 'Inject progress hint on dispatch (Codex / OpenCode / Pi)',
+  injectProgressHintHelp: 'Appends the [progress: N% stage] convention only to the instruction sent to the runner; task titles and queued drafts keep the original input.',
+  progressMcpTitle: 'Built-in progress MCP (optional, zero dependencies)',
+  progressMcpHelp: 'To report progress from other MCP clients, start this built-in stdio MCP server with the command below. It exposes the report_progress tool.',
   runnerUnavailable: 'CLI not found on this machine', stopTask: 'Stop', taskStopped: 'Stop signal sent',
   advancedOptions: 'Advanced options', optModel: 'Model (blank for default)', optAgent: 'Agent (optional)', optThinking: 'Thinking level', optWorktree: 'Use isolated Git worktree',
   runnerStatus: 'Local runners', installed: 'Ready', notInstalled: 'Missing'

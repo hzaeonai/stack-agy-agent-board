@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { clip, PREVIEW_CHARS, FULL_CHARS, STALE_MS, taskTitle } from '../codex-sessions.mjs';
 import { previewSessionFile, previewWorkspaceFile } from '../file-preview.mjs';
 import { scanWorkspaceFiles } from '../workspace-files.mjs';
+import { calcChecklistProgress, extractTextProgress } from '../progress.mjs';
 import { loadOpenCodeContextLimits, lookupContextWindow, RUNNER_META, redactText, resolveBinary } from './registry.mjs';
 
 export function resolveOpenCodeDb(env = process.env) {
@@ -46,6 +47,7 @@ function extractToolOutput(state) {
 function classifyToolKind(name) {
   const n = String(name || '').toLowerCase();
   if (n.includes('report_progress')) return 'progress';
+  if (n.includes('todowrite') || n === 'update_plan' || n.endsWith('__update_plan') || n.endsWith('/update_plan') || n.endsWith('.update_plan')) return 'plan';
   if (['shell', 'bash', 'exec', 'terminal', 'run_command'].includes(n)) return 'command';
   if (['edit', 'write', 'patch', 'apply_patch', 'multiedit', 'replace'].includes(n)) return 'file';
   if (n.includes('web') || n.includes('fetch') || n.includes('search')) return 'web';
@@ -179,6 +181,8 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
         if (p.type === 'text' && pd.text) {
           const text = String(pd.text).trim();
           if (!text) continue;
+          const hit = extractTextProgress(text);
+          if (hit) progress = hit.percent;
           counts.messages += 1;
           lastAgentMessage = text;
           finalMessage = text;
@@ -194,9 +198,19 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
           if (kind === 'progress') {
             counts.mcp += 1;
             const pct = Number(input.percent);
-            if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+            if (status !== 'failed' && Number.isFinite(pct) && pct >= 0 && pct <= 100) {
               progress = Math.round(pct);
-              pushItem({ kind: 'progress', ts: pts, status, title: `${progress}%`, full: '' });
+              const stage = typeof input.stage === 'string' ? input.stage.trim() : '';
+              pushItem({ kind: 'progress', ts: pts, status, title: stage ? `${progress}% · ${stage}` : `${progress}%`, full: '' });
+            }
+          } else if (kind === 'plan') {
+            const list = Array.isArray(input.todos) ? input.todos : Array.isArray(input.plan) ? input.plan : Array.isArray(input.items) ? input.items : null;
+            const pct = calcChecklistProgress(list);
+            if (status !== 'failed' && pct !== null) {
+              progress = pct;
+              pushItem({ kind: 'progress', ts: pts, status, title: `${pct}%`, full: '' });
+            } else {
+              pushItem({ kind: 'other', ts: pts, status, durationMs: dur, title: clip(tname, 180), full: outText || JSON.stringify({ tool: tname, input }, null, 2) });
             }
           } else if (kind === 'command') {
             counts.commands += 1;

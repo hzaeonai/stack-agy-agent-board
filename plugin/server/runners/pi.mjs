@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { clip, PREVIEW_CHARS, FULL_CHARS, STALE_MS, taskTitle } from '../codex-sessions.mjs';
 import { previewSessionFile, previewWorkspaceFile } from '../file-preview.mjs';
 import { scanWorkspaceFiles } from '../workspace-files.mjs';
+import { calcChecklistProgress, extractTextProgress } from '../progress.mjs';
 import { loadPiContextLimits, lookupContextWindow, RUNNER_META, redactText, resolveBinary } from './registry.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -190,6 +191,8 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
         if (part?.type === 'text' && part.text) {
           const text = String(part.text).trim();
           if (!text) continue;
+          const hit = extractTextProgress(text);
+          if (hit) progress = hit.percent;
           counts.messages += 1;
           lastAgentMessage = text;
           finalMessage = text;
@@ -213,12 +216,26 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
       const outText = textFromContent(msg.content);
       const status = msg.isError ? 'failed' : 'completed';
 
+      const isPlanTool = tname.includes('todowrite') || tname === 'update_plan' || tname.endsWith('__update_plan') || tname.endsWith('/update_plan') || tname.endsWith('.update_plan');
       if (tname.includes('report_progress')) {
         counts.mcp += 1;
         const pct = Number(call.input?.percent);
-        if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+        if (status !== 'failed' && Number.isFinite(pct) && pct >= 0 && pct <= 100) {
           progress = Math.round(pct);
-          pushItem({ kind: 'progress', ts, status, title: `${progress}%`, full: '' });
+          const stage = typeof call.input?.stage === 'string' ? call.input.stage.trim() : '';
+          pushItem({ kind: 'progress', ts, status, title: stage ? `${progress}% · ${stage}` : `${progress}%`, full: '' });
+        }
+      } else if (isPlanTool) {
+        const list = Array.isArray(call.input?.todos) ? call.input.todos : Array.isArray(call.input?.plan) ? call.input.plan : Array.isArray(call.input?.items) ? call.input.items : null;
+        const pct = status !== 'failed' ? calcChecklistProgress(list) : null;
+        if (pct !== null) {
+          progress = pct;
+          pushItem({ kind: 'progress', ts, status, title: `${pct}%`, full: '' });
+        } else if (tname.startsWith('mcp__')) {
+          counts.mcp += 1;
+          pushItem({ kind: 'mcp', ts, status, title: clip(call.name, 180), full: outText });
+        } else {
+          pushItem({ kind: 'other', ts, status, title: clip(call.name, 180), full: outText });
         }
       } else if (tname === 'bash' || tname === 'powershell') {
         counts.commands += 1;

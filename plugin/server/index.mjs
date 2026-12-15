@@ -14,6 +14,7 @@ import { createPiRunner } from './runners/pi.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_HTML_PATH = path.resolve(__dirname, '..', 'dist', 'app.html');
+const PROGRESS_MCP_PATH = path.resolve(__dirname, 'progress-mcp.mjs');
 
 export const APP_RESOURCE_URI = 'ui://stack-agy-agent-board/app.html';
 export const APP_MIME_TYPE = 'text/html;profile=mcp-app';
@@ -320,7 +321,13 @@ export function createRuntime({ dataDir, defaultCwd = process.cwd(), runners: in
     pi: createPiRunner({ getPermissionMode })
   };
 
-  controls = createControls({ dataDir, runners, external, defaultCwd });
+  controls = createControls({
+    dataDir,
+    runners,
+    external,
+    defaultCwd,
+    getInjectProgressHint: () => store.loadSettings().injectProgressHint
+  });
   return { store, runners, controls, external, defaultCwd, env };
 }
 
@@ -552,6 +559,7 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
         runners: detectRunners(env),
         defaultCwd,
         dataDir: store.dataDir,
+        progressMcpPath: PROGRESS_MCP_PATH,
         generatedAtMs: Date.now()
       }
     };
