@@ -7,10 +7,20 @@ import test from 'node:test';
 import { spawn } from 'node:child_process';
 import { createRuntime, handleToolCall, APP_MIME_TYPE, APP_RESOURCE_URI } from '../plugin/server/index.mjs';
 
+function isolatedEnv(tmp) {
+  return {
+    ...process.env,
+    HOME: path.join(tmp, 'home'),
+    XDG_CONFIG_HOME: path.join(tmp, 'home', '.config'),
+    CODEX_HOME: path.join(tmp, 'home', '.codex'),
+    PI_CODING_AGENT_DIR: path.join(tmp, 'home', '.pi', 'agent')
+  };
+}
+
 test('MCP 协议端到端握手、工具清单与 UI 资源读取', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-mcp-'));
   const serverPath = path.resolve('plugin/server/index.mjs');
-  const child = spawn(process.execPath, [serverPath, `--data-dir=${tmp}`], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [serverPath, `--data-dir=${tmp}`], { stdio: ['pipe', 'pipe', 'pipe'], env: isolatedEnv(tmp) });
   const rl = readline.createInterface({ input: child.stdout });
   const pending = new Map();
   rl.on('line', (line) => {
@@ -51,7 +61,7 @@ test('通过软链接路径启动 MCP server 也能正常响应 initialize（回
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-symlink-'));
   const linkDir = path.join(tmp, 'linked-plugin');
   fs.symlinkSync(path.resolve('plugin'), linkDir);
-  const child = spawn(process.execPath, [path.join(linkDir, 'server', 'index.mjs'), `--data-dir=${path.join(tmp, 'data')}`], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [path.join(linkDir, 'server', 'index.mjs'), `--data-dir=${path.join(tmp, 'data')}`], { stdio: ['pipe', 'pipe', 'pipe'], env: isolatedEnv(tmp) });
   const rl = readline.createInterface({ input: child.stdout });
   try {
     const reply = await new Promise((resolve, reject) => {
@@ -96,6 +106,7 @@ test('dispatch_agent_task 默认使用当前工作区、不写死模型，并支
   const ctx = createRuntime({
     dataDir: tmp,
     defaultCwd: tmp,
+    env: isolatedEnv(tmp),
     runners: { codex: makeFakeRunner('codex', false), opencode: makeFakeRunner('opencode', true), pi: makeFakeRunner('pi', true) },
     dispatches: () => ({ codex: new Map(), opencode: new Map(), pi: new Map() })
   });

@@ -23,6 +23,23 @@ import { parseOpenCodeSession } from '../plugin/server/runners/opencode.mjs';
 import { parsePiJsonl } from '../plugin/server/runners/pi.mjs';
 import { createStore, DEFAULT_SETTINGS, sanitizeSettings } from '../plugin/server/store.mjs';
 import { createRuntime, handleToolCall } from '../plugin/server/index.mjs';
+import {
+  PROGRESS_BLOCK_END,
+  PROGRESS_BLOCK_START,
+  removeProgressBlock,
+  syncGlobalProgress,
+  upsertProgressBlock
+} from '../plugin/server/progress-sync.mjs';
+
+function isolatedEnv(tmp) {
+  return {
+    ...process.env,
+    HOME: path.join(tmp, 'home'),
+    XDG_CONFIG_HOME: path.join(tmp, 'home', '.config'),
+    CODEX_HOME: path.join(tmp, 'home', '.codex'),
+    PI_CODING_AGENT_DIR: path.join(tmp, 'home', '.pi', 'agent')
+  };
+}
 
 test('extractTextProgress 解析括号与 HTML 注释标记，忽略代码示例并取最后有效值', () => {
   assert.deepEqual(extractTextProgress('开始\n[progress: 45%]'), { percent: 45, stage: '' });
@@ -485,6 +502,7 @@ test('派发时仅向 runner 注入提示词，命令草稿与任务标题保留
   const ctx = createRuntime({
     dataDir: tmp,
     defaultCwd: tmp,
+    env: isolatedEnv(tmp),
     runners: { codex: fakeRunner, opencode: fakeRunner, pi: fakeRunner },
     dispatches: () => ({ codex: new Map(), opencode: new Map(), pi: new Map() })
   });
@@ -544,15 +562,179 @@ test('派发时仅向 runner 注入提示词，命令草稿与任务标题保留
 
 test('app_get_state 返回内置 progress-mcp.mjs 的绝对路径', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-state-'));
-  const ctx = createRuntime({ dataDir: tmp, defaultCwd: tmp });
+  const ctx = createRuntime({ dataDir: tmp, defaultCwd: tmp, env: isolatedEnv(tmp) });
   try {
     const res = await handleToolCall('app_get_state', {}, ctx);
     const mcpPath = res.structuredContent.progressMcpPath;
     assert.ok(path.isAbsolute(mcpPath));
     assert.ok(mcpPath.endsWith('progress-mcp.mjs'));
     assert.ok(fs.existsSync(mcpPath));
+    assert.ok('globalProgressSync' in res.structuredContent);
   } finally {
     ctx.controls.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('progress-sync: upsertProgressBlock 幂等，removeProgressBlock 精准保留用户原文', () => {
+  const original = '# 用户规则\n\n- 保留这条规则\n';
+  const once = upsertProgressBlock(original);
+  assert.ok(once.startsWith(original));
+  assert.ok(once.includes(PROGRESS_BLOCK_START));
+  assert.ok(once.includes(PROGRESS_BLOCK_END));
+  assert.ok(once.includes('[progress: 百分比% 简短阶段说明]'));
+
+  const twice = upsertProgressBlock(once);
+  assert.equal(twice, once);
+  assert.equal(twice.split(PROGRESS_BLOCK_START).length - 1, 1);
+  assert.equal(twice.split(PROGRESS_BLOCK_END).length - 1, 1);
+
+  // 已存在受控块时原地替换为最新内容，不重复追加
+  const stale = once.replace('任务进度回报', '旧内容');
+  const refreshed = upsertProgressBlock(stale);
+  assert.equal(refreshed, once);
+  assert.equal(refreshed.split(PROGRESS_BLOCK_START).length - 1, 1);
+
+  assert.equal(removeProgressBlock(once), original);
+  assert.equal(removeProgressBlock(original), original);
+
+  const emptyAdded = upsertProgressBlock('');
+  assert.ok(emptyAdded.startsWith(PROGRESS_BLOCK_START));
+  assert.equal(removeProgressBlock(emptyAdded), '');
+});
+
+test('syncGlobalProgress 仅同步已存在的 CLI 目录并支持关闭时精准移除', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-global-sync-'));
+  try {
+    const env = isolatedEnv(tmp);
+    const ocDir = path.join(env.XDG_CONFIG_HOME, 'opencode');
+    const codexDir = env.CODEX_HOME;
+    const piDir = env.PI_CODING_AGENT_DIR;
+    fs.mkdirSync(ocDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+    const ocFile = path.join(ocDir, 'AGENTS.md');
+    const codexFile = path.join(codexDir, 'AGENTS.md');
+    const ocUser = '# OpenCode 全局规则\n\n- 保留我\n';
+    const codexUser = '# Codex 全局规则\n';
+    fs.writeFileSync(ocFile, ocUser, 'utf8');
+    fs.writeFileSync(codexFile, codexUser, 'utf8');
+
+    const on = syncGlobalProgress({ enabled: true, env });
+    assert.equal(on.enabled, true);
+    assert.ok(Date.parse(on.updatedAt) > 0);
+    assert.equal(on.targets.opencode.status, 'synced');
+    assert.equal(on.targets.codex.status, 'synced');
+    assert.equal(on.targets.pi.status, 'skipped');
+    assert.equal(fs.existsSync(piDir), false);
+    assert.equal(fs.readFileSync(ocFile, 'utf8'), upsertProgressBlock(ocUser));
+    assert.equal(fs.readFileSync(codexFile, 'utf8'), upsertProgressBlock(codexUser));
+
+    const again = syncGlobalProgress({ enabled: true, env });
+    assert.equal(again.targets.opencode.status, 'synced');
+    assert.equal(fs.readFileSync(ocFile, 'utf8').split(PROGRESS_BLOCK_START).length - 1, 1);
+    assert.equal(fs.readFileSync(codexFile, 'utf8').split(PROGRESS_BLOCK_START).length - 1, 1);
+
+    const off = syncGlobalProgress({ enabled: false, env });
+    assert.equal(off.enabled, false);
+    assert.equal(off.targets.opencode.status, 'removed');
+    assert.equal(off.targets.codex.status, 'removed');
+    assert.equal(off.targets.pi.status, 'skipped');
+    assert.equal(fs.readFileSync(ocFile, 'utf8'), ocUser);
+    assert.equal(fs.readFileSync(codexFile, 'utf8'), codexUser);
+
+    const offAgain = syncGlobalProgress({ enabled: false, env });
+    assert.equal(offAgain.targets.opencode.status, 'clean');
+    assert.equal(offAgain.targets.codex.status, 'clean');
+
+    // targets 覆盖：不存在的父目录仍跳过，已存在目录写入受控块
+    const customDir = path.join(tmp, 'custom-cli');
+    fs.mkdirSync(customDir, { recursive: true });
+    const customFile = path.join(customDir, 'AGENTS.md');
+    const custom = syncGlobalProgress({
+      enabled: true,
+      env,
+      targets: { opencode: customFile, codex: path.join(tmp, 'missing-cli', 'AGENTS.md') }
+    });
+    assert.equal(custom.targets.opencode.status, 'synced');
+    assert.equal(custom.targets.codex.status, 'skipped');
+    assert.equal(custom.targets.pi.status, 'skipped');
+    assert.ok(fs.readFileSync(customFile, 'utf8').includes(PROGRESS_BLOCK_START));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('store 的 syncGlobalProgress 默认开启并持久化布尔值', () => {
+  assert.equal(DEFAULT_SETTINGS.syncGlobalProgress, true);
+  assert.equal(sanitizeSettings({}).syncGlobalProgress, true);
+  assert.equal(sanitizeSettings({ syncGlobalProgress: false }).syncGlobalProgress, false);
+  assert.equal(sanitizeSettings({ syncGlobalProgress: true }).syncGlobalProgress, true);
+  assert.equal(sanitizeSettings({ syncGlobalProgress: 'false' }).syncGlobalProgress, true);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-sync-settings-'));
+  try {
+    const store = createStore(tmp);
+    assert.equal(store.loadSettings().syncGlobalProgress, true);
+    const off = store.saveSettings({ syncGlobalProgress: false });
+    assert.equal(off.syncGlobalProgress, false);
+    assert.equal(createStore(tmp).loadSettings().syncGlobalProgress, false);
+    const on = store.saveSettings({ syncGlobalProgress: true });
+    assert.equal(on.syncGlobalProgress, true);
+    assert.equal(createStore(tmp).loadSettings().syncGlobalProgress, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('createRuntime 启动自动同步，app_save_settings 切换 syncGlobalProgress 并返回 globalProgressSync', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-sync-runtime-'));
+  try {
+    const env = isolatedEnv(tmp);
+    const ocDir = path.join(env.XDG_CONFIG_HOME, 'opencode');
+    const codexDir = env.CODEX_HOME;
+    fs.mkdirSync(ocDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+    const ocFile = path.join(ocDir, 'AGENTS.md');
+    const codexFile = path.join(codexDir, 'AGENTS.md');
+    const ocUser = '# 已有 OpenCode 规则\n';
+    fs.writeFileSync(ocFile, ocUser, 'utf8');
+
+    const ctx = createRuntime({ dataDir: path.join(tmp, 'data'), defaultCwd: tmp, env });
+    try {
+      // 默认开启：初始化时即自动同步到已存在的 执行器 目录
+      assert.equal(ctx.globalProgressSync?.enabled, true);
+      assert.equal(ctx.globalProgressSync?.targets.opencode.status, 'synced');
+      assert.equal(ctx.globalProgressSync?.targets.codex.status, 'synced');
+      assert.equal(ctx.globalProgressSync?.targets.pi.status, 'skipped');
+      assert.ok(fs.readFileSync(ocFile, 'utf8').includes(PROGRESS_BLOCK_START));
+      assert.ok(fs.readFileSync(codexFile, 'utf8').includes(PROGRESS_BLOCK_START));
+
+      const state = await handleToolCall('app_get_state', {}, ctx);
+      assert.equal(state.structuredContent.settings.syncGlobalProgress, true);
+      assert.equal(state.structuredContent.globalProgressSync.enabled, true);
+      assert.equal(state.structuredContent.globalProgressSync.targets.codex.status, 'synced');
+
+      const savedOff = await handleToolCall('app_save_settings', { settings: { syncGlobalProgress: false } }, ctx);
+      assert.equal(savedOff.structuredContent.settings.syncGlobalProgress, false);
+      assert.equal(savedOff.structuredContent.globalProgressSync.enabled, false);
+      assert.equal(savedOff.structuredContent.globalProgressSync.targets.opencode.status, 'removed');
+      assert.equal(savedOff.structuredContent.globalProgressSync.targets.codex.status, 'removed');
+      assert.equal(savedOff.structuredContent.globalProgressSync.targets.pi.status, 'skipped');
+      assert.equal(fs.readFileSync(ocFile, 'utf8'), ocUser);
+      assert.ok(!fs.readFileSync(codexFile, 'utf8').includes(PROGRESS_BLOCK_START));
+      assert.equal(createStore(ctx.store.dataDir).loadSettings().syncGlobalProgress, false);
+
+      const savedOn = await handleToolCall('app_save_settings', { settings: { syncGlobalProgress: true } }, ctx);
+      assert.equal(savedOn.structuredContent.settings.syncGlobalProgress, true);
+      assert.equal(savedOn.structuredContent.globalProgressSync.enabled, true);
+      assert.equal(savedOn.structuredContent.globalProgressSync.targets.opencode.status, 'synced');
+      assert.equal(savedOn.structuredContent.globalProgressSync.targets.codex.status, 'synced');
+      assert.ok(fs.readFileSync(ocFile, 'utf8').includes(PROGRESS_BLOCK_START));
+      assert.equal(ctx.globalProgressSync.enabled, true);
+    } finally {
+      ctx.controls.close();
+    }
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

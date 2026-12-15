@@ -657,6 +657,7 @@ input[type=checkbox] { accent-color: var(--accent); }
 .settings-label { flex: 1; min-width: 0; }
 .settings-label h3 { font-size: 13px; font-weight: 600; }
 .settings-label p { color: var(--muted); font-size: 12px; line-height: 1.55; margin-top: 2px; }
+.global-sync-status { margin-top: 4px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .settings-row .cselect-trigger { flex: none; width: 138px; min-height: 32px; color: var(--ink); }
 .settings-row .cselect-trigger:is(:hover,[data-state=open]) { color: var(--accent); }
 .settings-mcp-row { align-items: flex-start; }

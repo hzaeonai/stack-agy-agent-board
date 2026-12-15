@@ -11,7 +11,8 @@ export const DEFAULT_SETTINGS = {
   pollSec: 3,
   defaultRunner: 'codex',
   permissionMode: 'auto',
-  injectProgressHint: true
+  injectProgressHint: true,
+  syncGlobalProgress: true
 };
 
 const LANGS = new Set(['auto', 'zh-CN', 'zh-TW', 'en']);
@@ -27,6 +28,7 @@ export function sanitizeSettings(raw = {}) {
   if (RUNNER_IDS.includes(raw.defaultRunner)) out.defaultRunner = raw.defaultRunner;
   if (PERM_MODES.has(raw.permissionMode)) out.permissionMode = raw.permissionMode;
   if (typeof raw.injectProgressHint === 'boolean') out.injectProgressHint = raw.injectProgressHint;
+  if (typeof raw.syncGlobalProgress === 'boolean') out.syncGlobalProgress = raw.syncGlobalProgress;
   return out;
 }
 

@@ -7,6 +7,7 @@ import { clip } from './codex-sessions.mjs';
 import { createControls } from './controls.mjs';
 import { createDispatchIndex } from './dispatches.mjs';
 import { createStore, resolveDataDir } from './store.mjs';
+import { syncGlobalProgress as defaultSyncGlobalProgress } from './progress-sync.mjs';
 import { detectRunners, isValidRunner, listRunnerModels, parseTaskKey, RUNNER_IDS, RUNNER_META } from './runners/registry.mjs';
 import { createCodexRunner } from './runners/codex.mjs';
 import { createOpenCodeRunner } from './runners/opencode.mjs';
@@ -309,10 +310,42 @@ function makePlaceholderSummary(row, active) {
   };
 }
 
-export function createRuntime({ dataDir, defaultCwd = process.cwd(), runners: injectedRunners, dispatches: injectedDispatches, env = process.env } = {}) {
+export function createRuntime({
+  dataDir,
+  defaultCwd = process.cwd(),
+  runners: injectedRunners,
+  dispatches: injectedDispatches,
+  env = process.env,
+  syncProgress = true,
+  syncGlobalProgress: injectedSync,
+  syncGlobalProgressFn: injectedSyncFn
+} = {}) {
   const store = createStore(dataDir);
   const getPermissionMode = () => store.loadSettings().permissionMode;
   const external = injectedDispatches || createDispatchIndex();
+  const syncProgressFn = typeof injectedSyncFn === 'function'
+    ? injectedSyncFn
+    : typeof injectedSync === 'function'
+      ? injectedSync
+      : defaultSyncGlobalProgress;
+  const syncEnabled = syncProgress !== false && injectedSync !== false;
+
+  const syncState = { value: null };
+  const runSync = (enabled) => {
+    try {
+      return syncProgressFn({ enabled, env });
+    } catch (err) {
+      return {
+        enabled: Boolean(enabled),
+        updatedAt: new Date().toISOString(),
+        targets: {},
+        error: String(err?.message || err)
+      };
+    }
+  };
+  if (syncEnabled) {
+    syncState.value = runSync(store.loadSettings().syncGlobalProgress);
+  }
 
   let controls;
   const runners = injectedRunners || {
@@ -328,7 +361,23 @@ export function createRuntime({ dataDir, defaultCwd = process.cwd(), runners: in
     defaultCwd,
     getInjectProgressHint: () => store.loadSettings().injectProgressHint
   });
-  return { store, runners, controls, external, defaultCwd, env };
+  const runtime = {
+    store,
+    runners,
+    controls,
+    external,
+    defaultCwd,
+    env,
+    syncProgressFn,
+    syncProgress: syncEnabled,
+    getGlobalProgressSync: () => syncState.value,
+    setGlobalProgressSync: (value) => { syncState.value = value; }
+  };
+  Object.defineProperty(runtime, 'globalProgressSync', {
+    get: () => syncState.value,
+    enumerable: true
+  });
+  return runtime;
 }
 
 export async function handleToolCall(name, args = {}, ctx = {}) {
@@ -552,6 +601,9 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
 
   if (name === 'app_get_state') {
     const settings = store.loadSettings();
+    const globalProgressSync = (typeof ctx.getGlobalProgressSync === 'function'
+      ? ctx.getGlobalProgressSync()
+      : ctx.globalProgressSync) || null;
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: {
@@ -560,6 +612,7 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
         defaultCwd,
         dataDir: store.dataDir,
         progressMcpPath: PROGRESS_MCP_PATH,
+        globalProgressSync,
         generatedAtMs: Date.now()
       }
     };
@@ -573,9 +626,28 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
 
   if (name === 'app_save_settings') {
     const settings = store.saveSettings(args?.settings || {});
+    const syncFn = typeof ctx.syncProgressFn === 'function'
+      ? ctx.syncProgressFn
+      : typeof ctx.syncGlobalProgressFn === 'function'
+        ? ctx.syncGlobalProgressFn
+        : typeof ctx.syncGlobalProgress === 'function'
+          ? ctx.syncGlobalProgress
+          : defaultSyncGlobalProgress;
+    let globalProgressSync;
+    try {
+      globalProgressSync = syncFn({ enabled: settings.syncGlobalProgress, env });
+    } catch (err) {
+      globalProgressSync = {
+        enabled: Boolean(settings.syncGlobalProgress),
+        updatedAt: new Date().toISOString(),
+        targets: {},
+        error: String(err?.message || err)
+      };
+    }
+    if (typeof ctx.setGlobalProgressSync === 'function') ctx.setGlobalProgressSync(globalProgressSync);
     return {
       content: [{ type: 'text', text: '设置已保存' }],
-      structuredContent: { settings, generatedAtMs: Date.now() }
+      structuredContent: { settings, globalProgressSync, generatedAtMs: Date.now() }
     };
   }
 
