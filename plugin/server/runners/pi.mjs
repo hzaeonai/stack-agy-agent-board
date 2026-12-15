@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { clip, PREVIEW_CHARS, FULL_CHARS, STALE_MS, taskTitle } from '../codex-sessions.mjs';
 import { previewSessionFile, previewWorkspaceFile } from '../file-preview.mjs';
 import { scanWorkspaceFiles } from '../workspace-files.mjs';
-import { calcChecklistProgress, extractTextProgress } from '../progress.mjs';
+import { calcChecklistProgress, computeTokenMetrics, extractTextProgress } from '../progress.mjs';
 import { loadPiContextLimits, lookupContextWindow, RUNNER_META, redactText, resolveBinary } from './registry.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -86,6 +86,7 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
   let lastStopReason = '';
   let totalInput = 0;
   let totalCached = 0;
+  let totalCacheWrite = 0;
   let totalOutput = 0;
   let totalTokens = 0;
   let totalCost = 0;
@@ -178,6 +179,7 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
       if (msg.usage) {
         totalInput += Number(msg.usage.input || 0);
         totalCached += Number(msg.usage.cacheRead || 0);
+        totalCacheWrite += Number(msg.usage.cacheWrite || 0);
         totalOutput += Number(msg.usage.output || 0);
         totalTokens += Number(msg.usage.totalTokens || 0);
         totalCost += Number(msg.usage.cost?.total || 0);
@@ -285,6 +287,18 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
   }
 
   const title = firstUserText ? taskTitle(firstUserText) : '(无提示词)';
+  const normalizedInput = totalInput + totalCached + totalCacheWrite;
+  const finalTotal = totalTokens || (normalizedInput + totalOutput);
+  const tokenMetrics = computeTokenMetrics({
+    input: normalizedInput,
+    cached: totalCached,
+    output: totalOutput,
+    reasoning: 0,
+    total: finalTotal,
+    genTokens: totalOutput,
+    durationMs: elapsedMs,
+    reported: finalTotal > 0
+  });
   const summary = {
     id,
     runner: 'pi',
@@ -310,7 +324,7 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
     turns: turns.length,
     currentTurnStartedAt: turns.at(-1)?.startedAt || startedAt,
     counts,
-    tokens: { input: totalInput, cached: totalCached, output: totalOutput, total: totalTokens, reported: totalTokens > 0 },
+    tokens: tokenMetrics,
     cost: totalCost,
     context,
     compactions,

@@ -390,11 +390,13 @@ input[type=checkbox] { accent-color: var(--accent); }
 .usage-stats { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 4px 0; }
 .usage-stats .metric { padding: 5px 8px; }
 .usage-stats .metric:nth-child(odd) { box-shadow: none; }
+.usage-stats .metric:nth-child(even) { box-shadow: -1px 0 var(--line); }
 .usage-stats .metric strong { font-size: 15px; font-variant-numeric: tabular-nums; }
 .usage-stats button.metric:hover { background: var(--accent-soft); }
 @container (min-width: 840px) {
-  .usage-stats { grid-template-columns: repeat(4,minmax(0,1fr)); }
+  .usage-stats { grid-template-columns: repeat(3,minmax(0,1fr)); }
   .usage-stats .metric + .metric { box-shadow: -1px 0 var(--line); }
+  .usage-stats .metric:nth-child(3n+1) { box-shadow: none; }
 }
 .metric-shortcuts { display: grid; grid-auto-columns: minmax(0,1fr); grid-auto-flow: column; }
 .metric { min-width: 0; display: grid; align-content: start; gap: 3px; padding: 4px 8px; border-radius: var(--radius-sm); text-align: left; }

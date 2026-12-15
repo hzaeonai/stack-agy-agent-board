@@ -28,7 +28,7 @@ export type SessionSummary = {
   model: string; effort: string; sandbox: string; approval: string;
   title: string; status: Status; startedAt: string; lastEventAt: string; elapsedMs: number; progress: number | null; turns: number;
   currentTurnStartedAt: string; counts: Counts;
-  tokens: { input: number; cached: number; output: number; total: number; reported?: boolean };
+  tokens: { input: number; cached: number; output: number; total: number; reasoning?: number; cacheHitRate?: number | null; tokensPerSec?: number | null; reported?: boolean };
   cost?: number;
   context: { used: number; window: number | null; sampledAt: string } | null;
   compactions: number; steps?: number; lastActivity: string; lastActivitySeq?: number; finalMessage: string; lastAgentMessage: string;

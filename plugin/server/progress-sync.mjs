@@ -1,12 +1,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const DEFAULT_PROGRESS_MCP_PATH = path.resolve(__dirname, 'progress-mcp.mjs');
+export const PROGRESS_MCP_SERVER_NAME = 'stack_agy_progress';
 
 export const PROGRESS_BLOCK_START = '<!-- stack-agy-agent-board:progress:start -->';
 export const PROGRESS_BLOCK_END = '<!-- stack-agy-agent-board:progress:end -->';
 
 const PROGRESS_BLOCK_LINE =
-  '- 任务进度回报（由 stack-agy-agent-board 同步，可在插件设置中关闭）：推进关键阶段时，请在阶段回复末尾附带一行 `[progress: 百分比% 简短阶段说明]`（例如 `[progress: 35% 完成核心修改]`），全部完成时输出 `[progress: 100%]`。若已挂载 `report_progress` 工具也可直接调用上报。';
+  '- 任务进度回报（由 stack-agy-agent-board 同步，可在插件设置中关闭）：开始任务时先调用 `report_progress`（OpenCode 通过 `execute` 调用 `tools.stack_agy_progress.report_progress({ percent, stage })`）上报 `10%`，每推进一个关键阶段立即同步上报最新百分比（`0..100`），完成时上报 `100%`；若无该工具，则在阶段回复中附带 `[progress: 百分比% 简短阶段说明]`。';
 
 const PROGRESS_BLOCK = `${PROGRESS_BLOCK_START}\n${PROGRESS_BLOCK_LINE}\n${PROGRESS_BLOCK_END}`;
 
@@ -147,16 +152,56 @@ function syncTarget(file, enabled) {
   }
 }
 
+function syncOpenCodeMcp(configDir, enabled, mcpScriptPath) {
+  const cfgFile = path.join(configDir, 'opencode.json');
+  let obj = {};
+  let mode = 0o644;
+  let exists = false;
+  try {
+    const st = fs.statSync(cfgFile);
+    if (!st.isFile()) return;
+    exists = true;
+    mode = st.mode & 0o777;
+    const raw = fs.readFileSync(cfgFile, 'utf8').trim();
+    if (raw) obj = JSON.parse(raw);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return;
+  }
+
+  if (enabled) {
+    if (!obj.mcp || typeof obj.mcp !== 'object' || Array.isArray(obj.mcp)) obj.mcp = {};
+    if (!obj.mcp.servers || typeof obj.mcp.servers !== 'object' || Array.isArray(obj.mcp.servers)) obj.mcp.servers = {};
+    const entry = { type: 'local', command: ['node', mcpScriptPath] };
+    const prev = obj.mcp.servers[PROGRESS_MCP_SERVER_NAME];
+    if (JSON.stringify(prev) === JSON.stringify(entry) && exists) return;
+    obj.mcp.servers[PROGRESS_MCP_SERVER_NAME] = entry;
+    atomicWrite(cfgFile, JSON.stringify(obj, null, 2) + '\n', mode);
+    return;
+  }
+
+  if (!exists || !obj.mcp?.servers?.[PROGRESS_MCP_SERVER_NAME]) return;
+  delete obj.mcp.servers[PROGRESS_MCP_SERVER_NAME];
+  if (!Object.keys(obj.mcp.servers).length) delete obj.mcp.servers;
+  if (!Object.keys(obj.mcp).length) delete obj.mcp;
+  atomicWrite(cfgFile, JSON.stringify(obj, null, 2) + '\n', mode);
+}
+
 /**
- * 向本机已安装 CLI 的全局规则文件同步或移除受控进度汇报块。
- * 仅操作父目录已存在的目标，不凭空创建配置目录；单个目标失败不影响其他目标。
+ * 向本机已安装 CLI 的全局规则文件同步或移除受控进度汇报块，
+ * 并为 OpenCode 自动注册/清理内置 progress-mcp.mjs，确保纯工具循环也能实时上报进度。
  */
-export function syncGlobalProgress({ enabled, env = process.env, targets } = {}) {
+export function syncGlobalProgress({ enabled, env = process.env, targets, progressMcpPath = DEFAULT_PROGRESS_MCP_PATH } = {}) {
   const on = Boolean(enabled);
   const resolved = resolveProgressTargets({ env, targets });
   const result = {};
   for (const id of ['opencode', 'codex', 'pi']) {
     result[id] = syncTarget(resolved[id], on);
+    if (id === 'opencode' && (result[id].status === 'synced' || result[id].status === 'removed' || result[id].status === 'clean')) {
+      try {
+        syncOpenCodeMcp(path.dirname(resolved[id]), on, progressMcpPath);
+      } catch { /* 不阻断主同步 */ }
+    }
   }
   return {
     enabled: on,

@@ -80,7 +80,7 @@ export function describeTask(detail) {
     `状态：${STATUS_ZH[s.status] || s.status}｜执行器：${label}｜模型：${s.model || '-'} ${s.effort || ''}`.trim(),
     `目录：${s.cwd || '-'}`,
     `开始：${s.startedAt || '-'}｜最近事件：${s.lastEventAt || '-'}｜耗时：${fmtDuration(s.elapsedMs)}｜轮次：${s.turns}`,
-    `统计：命令 ${s.counts.commands}（异常退出 ${s.counts.failedCommands}）｜改动文件 ${s.counts.filesTouched}｜MCP ${s.counts.mcp}｜搜索 ${s.counts.web}｜Token ${s.tokens.total}${s.cost ? `｜费用 $${Number(s.cost).toFixed(4)}` : ''}`,
+    `统计：命令 ${s.counts.commands}（异常退出 ${s.counts.failedCommands}）｜改动文件 ${s.counts.filesTouched}｜MCP ${s.counts.mcp}｜搜索 ${s.counts.web}｜Token ${s.tokens.total}${s.tokens.cacheHitRate != null ? `｜缓存命中率 ${s.tokens.cacheHitRate}%` : ''}${s.tokens.tokensPerSec != null ? `｜输出速率 ${s.tokens.tokensPerSec} tok/s` : ''}${s.cost ? `｜费用 $${Number(s.cost).toFixed(4)}` : ''}`,
     ...(s.progress != null ? [`最近上报进度：${s.progress}%`] : []),
     `任务：${clip(s.title, 300)}`
   ];
@@ -297,7 +297,7 @@ function makePlaceholderSummary(row, active) {
     turns: 1,
     currentTurnStartedAt: ts,
     counts: { commands: 0, failedCommands: 0, fileChanges: 0, mcp: 0, web: 0, messages: 0, subagents: 0, filesTouched: 0 },
-    tokens: { input: 0, cached: 0, output: 0, total: 0, reported: false },
+    tokens: { input: 0, cached: 0, output: 0, reasoning: 0, total: 0, cacheHitRate: null, tokensPerSec: null, reported: false },
     context: null,
     compactions: 0,
     steps: 0,

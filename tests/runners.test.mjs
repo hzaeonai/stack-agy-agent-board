@@ -7,6 +7,8 @@ import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { parseOpenCodeSession } from '../plugin/server/runners/opencode.mjs';
 import { parsePiJsonl } from '../plugin/server/runners/pi.mjs';
+import { applyRecord, createSessionState, summarize } from '../plugin/server/codex-sessions.mjs';
+import { computeTokenMetrics } from '../plugin/server/progress.mjs';
 import {
   loadOpenCodeContextLimits,
   lookupContextWindow,
@@ -58,7 +60,16 @@ test('parseOpenCodeSession 归一化消息、工具调用与费用', () => {
   assert.equal(parsed.summary.status, 'completed');
   assert.equal(parsed.summary.counts.commands, 1);
   assert.equal(parsed.summary.counts.fileChanges, 1);
-  assert.equal(parsed.summary.tokens.total, 1700);
+  // OpenCode tokens_input 为非缓存输入，总输入 = 1200 + 300(cache_read) + 0(cache_write)
+  assert.equal(parsed.summary.tokens.input, 1500);
+  assert.equal(parsed.summary.tokens.cached, 300);
+  assert.equal(parsed.summary.tokens.output, 400);
+  assert.equal(parsed.summary.tokens.reasoning, 100);
+  assert.equal(parsed.summary.tokens.total, 2000);
+  assert.equal(parsed.summary.tokens.cacheHitRate, 20);
+  // (400 + 100) / (7000ms / 1000) = 71.428... -> 71.4
+  assert.equal(parsed.summary.tokens.tokensPerSec, 71.4);
+  assert.equal(parsed.summary.tokens.reported, true);
   assert.equal(parsed.summary.cost, 0.0123);
   assert.equal(parsed.files.length, 1);
   assert.equal(parsed.files[0].path, 'src/auth.ts');
@@ -106,12 +117,195 @@ test('parsePiJsonl 解析模型、thinking、命令与改文件记录', () => {
   assert.equal(parsed.summary.effort, 'high');
   assert.equal(parsed.summary.status, 'completed');
   assert.equal(parsed.summary.counts.commands, 1);
+  assert.equal(parsed.summary.tokens.input, 800);
+  assert.equal(parsed.summary.tokens.cached, 0);
+  assert.equal(parsed.summary.tokens.output, 150);
+  assert.equal(parsed.summary.tokens.reasoning, 0);
   assert.equal(parsed.summary.tokens.total, 950);
+  assert.equal(parsed.summary.tokens.cacheHitRate, 0);
+  assert.equal(parsed.summary.tokens.tokensPerSec, 75);
+  assert.equal(parsed.summary.tokens.reported, true);
   assert.equal(parsed.summary.elapsedMs, 2000);
   assert.equal(parsed.summary.finalMessage, '全部测试已通过。');
   assert.equal(parsed.summary.context?.used, 300);
   assert.equal(parsed.summary.context?.window, 307200);
   assert.equal(parsed.summary.progress, 100);
+});
+
+test('三端 Token 指标精确归一化与零耗时/无缓存边界（无 NaN/Infinity）', () => {
+  // Codex：input_tokens 已包含 cached_input_tokens
+  const state = createSessionState('/tmp/codex-metrics.jsonl');
+  applyRecord(state, {
+    type: 'session_meta',
+    timestamp: '2026-12-15T01:00:00.000Z',
+    payload: { id: '11111111-2222-3333-4444-555555555555', cwd: '/tmp/codex-metrics' }
+  });
+  applyRecord(state, {
+    type: 'event_msg',
+    timestamp: '2026-12-15T01:00:00.000Z',
+    payload: { type: 'task_started', turn_id: 't1' }
+  });
+  applyRecord(state, {
+    type: 'event_msg',
+    timestamp: '2026-12-15T01:00:01.000Z',
+    payload: {
+      type: 'token_count',
+      info: {
+        total_token_usage: {
+          input_tokens: 1000,
+          cached_input_tokens: 400,
+          output_tokens: 200,
+          reasoning_output_tokens: 50,
+          total_tokens: 1250
+        }
+      }
+    }
+  });
+  applyRecord(state, {
+    type: 'event_msg',
+    timestamp: '2026-12-15T01:00:02.000Z',
+    payload: { type: 'task_complete', turn_id: 't1' }
+  });
+  const codexTokens = summarize(state, Date.parse('2026-12-15T01:00:03.000Z')).tokens;
+  assert.deepEqual(codexTokens, {
+    input: 1000,
+    cached: 400,
+    output: 200,
+    reasoning: 50,
+    total: 1250,
+    cacheHitRate: 40,
+    tokensPerSec: 100,
+    reported: true
+  });
+
+  // Codex：0 耗时边界 -> tokensPerSec 为 null，不出现 Infinity
+  const zeroMs = createSessionState('/tmp/codex-zero.jsonl');
+  applyRecord(zeroMs, { type: 'event_msg', timestamp: '2026-12-15T01:00:00.000Z', payload: { type: 'task_started', turn_id: 't1' } });
+  applyRecord(zeroMs, {
+    type: 'event_msg',
+    timestamp: '2026-12-15T01:00:00.000Z',
+    payload: {
+      type: 'token_count',
+      info: { total_token_usage: { input_tokens: 100, cached_input_tokens: 0, output_tokens: 20, total_tokens: 120 } }
+    }
+  });
+  applyRecord(zeroMs, { type: 'event_msg', timestamp: '2026-12-15T01:00:00.000Z', payload: { type: 'task_complete', turn_id: 't1' } });
+  const zeroTokens = summarize(zeroMs, Date.parse('2026-12-15T01:00:00.000Z')).tokens;
+  assert.equal(zeroTokens.cacheHitRate, 0);
+  assert.equal(zeroTokens.tokensPerSec, null);
+  assert.equal(Number.isFinite(zeroTokens.tokensPerSec), false);
+
+  // OpenCode：优先使用 firstToken 到 completed 的真实生成耗时，并计入 cache_write
+  const now = 1797310325000;
+  const ocRow = {
+    id: 'ses_metrics_12345',
+    directory: '/tmp/oc-metrics',
+    title: '指标测试',
+    tokens_input: 200,
+    tokens_cache_read: 300,
+    tokens_cache_write: 100,
+    tokens_output: 100,
+    tokens_reasoning: 50,
+    time_created: now - 10000,
+    time_updated: now - 1000,
+    time_busy: now - 5000,
+    time_idle: now - 1000,
+    idle_outcome: 'completed'
+  };
+  const ocMessages = [
+    { id: 'msg_1', type: 'user', seq: 1, time_created: now - 9000, time_updated: now - 9000, data: '{}' },
+    {
+      id: 'msg_2', type: 'assistant', seq: 2, time_created: now - 10000, time_updated: now - 4000,
+      data: JSON.stringify({ time: { created: now - 10000, firstToken: now - 6000, completed: now - 4000 } })
+    }
+  ];
+  const ocParsed = parseOpenCodeSession(ocRow, ocMessages, [], { active: false, now });
+  assert.equal(ocParsed.summary.tokens.input, 600);
+  assert.equal(ocParsed.summary.tokens.cached, 300);
+  assert.equal(ocParsed.summary.tokens.output, 100);
+  assert.equal(ocParsed.summary.tokens.reasoning, 50);
+  assert.equal(ocParsed.summary.tokens.total, 750);
+  assert.equal(ocParsed.summary.tokens.cacheHitRate, 50);
+  // (100 + 50) / (2000ms / 1000) = 75 tok/s
+  assert.equal(ocParsed.summary.tokens.tokensPerSec, 75);
+
+  // OpenCode：真实生成耗时为 0 时兜底 elapsedMs，无缓存时命中率为 0
+  const ocFallbackRow = { ...ocRow, tokens_input: 100, tokens_cache_read: 0, tokens_cache_write: 0, tokens_output: 10, tokens_reasoning: 0, time_created: now - 4000, time_updated: now - 1000 };
+  const ocFallbackMsgs = [
+    { id: 'msg_1', type: 'user', seq: 1, time_created: now - 4000, time_updated: now - 4000, data: '{}' },
+    {
+      id: 'msg_2', type: 'assistant', seq: 2, time_created: now - 5000, time_updated: now - 5000,
+      data: JSON.stringify({ time: { created: now - 5000, completed: now - 5000 } })
+    }
+  ];
+  const ocFallback = parseOpenCodeSession(ocFallbackRow, ocFallbackMsgs, [], { active: false, now });
+  assert.equal(ocFallback.summary.tokens.input, 100);
+  assert.equal(ocFallback.summary.tokens.total, 110);
+  assert.equal(ocFallback.summary.tokens.cacheHitRate, 0);
+  assert.equal(ocFallback.summary.tokens.tokensPerSec, 3.3);
+
+  // OpenCode：全零数据无 NaN/Infinity
+  const ocEmpty = parseOpenCodeSession({ id: 'ses_empty_12345', directory: '/tmp/empty' }, [], [], { active: false, now });
+  assert.equal(ocEmpty.summary.tokens.cacheHitRate, null);
+  assert.equal(ocEmpty.summary.tokens.tokensPerSec, null);
+  for (const v of Object.values(ocEmpty.summary.tokens)) {
+    if (typeof v === 'number') assert.equal(Number.isFinite(v), true);
+  }
+
+  // Pi：input 为非缓存输入，总输入归一化包含 cacheRead + cacheWrite
+  const piLine = (usage, durationMs) => JSON.stringify({
+    type: 'message', id: 'a1', timestamp: '2026-12-15T01:00:02.000Z',
+    message: {
+      role: 'assistant', durationMs, stopReason: 'stop',
+      usage,
+      content: [{ type: 'text', text: 'ok' }]
+    }
+  });
+  const piHead = JSON.stringify({
+    type: 'session', version: 3, id: '01a24e42-66c0-73c3-9a09-5bb2129f5d58',
+    timestamp: '2026-12-15T01:00:00.000Z', cwd: '/tmp/pi-metrics'
+  });
+  const piUser = JSON.stringify({
+    type: 'message', id: 'u1', timestamp: '2026-12-15T01:00:01.000Z',
+    message: { role: 'user', content: [{ type: 'text', text: '指标测试' }] }
+  });
+  const piParsed = parsePiJsonl([piHead, piUser, piLine({
+    input: 100, cacheRead: 300, cacheWrite: 50, output: 40, totalTokens: 0, cost: { total: 0.002 }
+  }, 1000)].join('\n'), { active: false });
+  assert.equal(piParsed.summary.tokens.input, 450);
+  assert.equal(piParsed.summary.tokens.cached, 300);
+  assert.equal(piParsed.summary.tokens.output, 40);
+  assert.equal(piParsed.summary.tokens.reasoning, 0);
+  assert.equal(piParsed.summary.tokens.total, 490);
+  assert.equal(piParsed.summary.tokens.cacheHitRate, 66.7);
+  assert.equal(piParsed.summary.tokens.tokensPerSec, 40);
+  assert.equal(piParsed.summary.tokens.reported, true);
+
+  // Pi：0 耗时边界 -> tokensPerSec 为 null
+  const piZero = parsePiJsonl([piHead, piUser, piLine({
+    input: 100, cacheRead: 0, cacheWrite: 0, output: 40, totalTokens: 140
+  }, 0)].join('\n'), { active: false });
+  assert.equal(piZero.summary.tokens.cacheHitRate, 0);
+  assert.equal(piZero.summary.tokens.tokensPerSec, null);
+
+  // 纯函数边界：无输入/无输出/非法数值绝不产生 NaN 或 Infinity
+  const empty = computeTokenMetrics({ input: 0, cached: 0, output: 0, durationMs: 0 });
+  assert.equal(empty.cacheHitRate, null);
+  assert.equal(empty.tokensPerSec, null);
+  const clamped = computeTokenMetrics({ input: 100, cached: 200, output: 10, durationMs: 1000 });
+  assert.equal(clamped.cacheHitRate, 100);
+  assert.equal(clamped.tokensPerSec, 10);
+  const invalid = computeTokenMetrics({ input: Number.NaN, cached: Number.POSITIVE_INFINITY, output: -5, durationMs: Number.NaN });
+  assert.deepEqual(invalid, {
+    input: 0,
+    cached: 0,
+    output: 0,
+    reasoning: 0,
+    total: 0,
+    cacheHitRate: null,
+    tokensPerSec: null,
+    reported: false
+  });
 });
 
 test('动态模型列表解析（Codex / OpenCode / Pi）绝不写死模型', () => {

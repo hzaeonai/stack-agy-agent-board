@@ -64,6 +64,60 @@ export function calcChecklistProgress(items) {
   return Math.max(0, Math.min(100, Math.round((score / items.length) * 100)));
 }
 
+function finiteNonNeg(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * 三端统一的 Token 指标归一化纯函数。
+ * - cacheHitRate：缓存读取 / 总输入百分比（0..100，保留 1 位小数；无输入时为 null）
+ * - tokensPerSec：生成 Token / 耗时秒数（tok/s，保留 1 位小数；无输出或耗时 <= 0 时为 null）
+ * 任何非法/缺失值都不会产生 NaN 或 Infinity。
+ */
+export function computeTokenMetrics({
+  input = 0,
+  cached = 0,
+  output = 0,
+  reasoning = 0,
+  total = null,
+  genTokens = null,
+  durationMs = 0,
+  fallbackDurationMs = 0,
+  reported = false
+} = {}) {
+  const safeInput = finiteNonNeg(input);
+  const safeCached = finiteNonNeg(cached);
+  const safeOutput = finiteNonNeg(output);
+  const safeReasoning = finiteNonNeg(reasoning);
+  const rawTotal = Number(total);
+  const safeTotal = Number.isFinite(rawTotal) && rawTotal >= 0
+    ? rawTotal
+    : safeInput + safeOutput + safeReasoning;
+  const cacheHitRate = safeInput > 0
+    ? Math.max(0, Math.min(100, Number(((Math.min(safeCached, safeInput) / safeInput) * 100).toFixed(1))))
+    : null;
+  const generated = genTokens === null || genTokens === undefined ? safeOutput : finiteNonNeg(genTokens);
+  let ms = Number(durationMs);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    const fallback = Number(fallbackDurationMs);
+    ms = Number.isFinite(fallback) && fallback > 0 ? fallback : 0;
+  }
+  const tokensPerSec = generated > 0 && ms > 0
+    ? Number((generated / (ms / 1000)).toFixed(1))
+    : null;
+  return {
+    input: safeInput,
+    cached: safeCached,
+    output: safeOutput,
+    reasoning: safeReasoning,
+    total: safeTotal,
+    cacheHitRate,
+    tokensPerSec: tokensPerSec !== null && Number.isFinite(tokensPerSec) ? tokensPerSec : null,
+    reported: Boolean(reported)
+  };
+}
+
 /** 在派发给底层 runner 的指令末尾追加极简进度汇报约定。 */
 export function appendProgressHint(text, enabled = true) {
   if (!enabled) return text;

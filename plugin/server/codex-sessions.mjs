@@ -6,7 +6,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { previewSessionFile, previewWorkspaceFile } from './file-preview.mjs';
 import { scanWorkspaceFiles } from './workspace-files.mjs';
-import { calcChecklistProgress, extractTextProgress } from './progress.mjs';
+import { calcChecklistProgress, computeTokenMetrics, extractTextProgress } from './progress.mjs';
 
 export const PREVIEW_CHARS = 600;
 export const FULL_CHARS = 200_000;
@@ -517,6 +517,21 @@ export function summarize(state, now = Date.now()) {
     return sum + turnTime(turn, end);
   }, 0);
   const tokens = state.tokens || {};
+  const tokenInput = Number(tokens.input_tokens) || 0;
+  const tokenCached = Number(tokens.cached_input_tokens) || 0;
+  const tokenOutput = Number(tokens.output_tokens) || 0;
+  const tokenReasoning = Number(tokens.reasoning_output_tokens) || 0;
+  const tokenTotal = Number(tokens.total_tokens) || (tokenInput + tokenOutput);
+  const tokenMetrics = computeTokenMetrics({
+    input: tokenInput,
+    cached: tokenCached,
+    output: tokenOutput,
+    reasoning: tokenReasoning,
+    total: tokenTotal,
+    genTokens: tokenOutput,
+    durationMs: elapsedMs,
+    reported: state.tokens !== null
+  });
   return {
     id: meta.id || info.id || '',
     file: state.file,
@@ -536,7 +551,7 @@ export function summarize(state, now = Date.now()) {
     turns: state.turns.length,
     currentTurnStartedAt: status === 'running' ? state.turns[state.turns.length - 1].startedAt : '',
     counts: { ...state.counts, filesTouched: state.files.size },
-    tokens: { input: Number(tokens.input_tokens) || 0, cached: Number(tokens.cached_input_tokens) || 0, output: Number(tokens.output_tokens) || 0, total: Number(tokens.total_tokens) || 0, reported: state.tokens !== null },
+    tokens: tokenMetrics,
     context: state.context,
     compactions: state.compactions,
     steps: state.steps,

@@ -26,6 +26,7 @@ import { createRuntime, handleToolCall } from '../plugin/server/index.mjs';
 import {
   PROGRESS_BLOCK_END,
   PROGRESS_BLOCK_START,
+  PROGRESS_MCP_SERVER_NAME,
   removeProgressBlock,
   syncGlobalProgress,
   upsertProgressBlock
@@ -274,6 +275,67 @@ test('OpenCode 解析器支持任意 server report_progress、todowrite 与文�
     }
   ], { active: false });
   assert.equal(textParsed.summary.progress, 64);
+});
+
+test('OpenCode 解析 execute 嵌套 state.metadata.toolCalls 的 report_progress 与 todowrite', () => {
+  const { row, messages, baseParts } = baseOpenCodeSession();
+
+  const nestedProgress = parseOpenCodeSession(row, messages, [
+    ...baseParts,
+    {
+      message_id: 'msg_2', ordinal: 0, type: 'tool', time_created: 1797310320000,
+      data: JSON.stringify({
+        name: 'execute',
+        state: {
+          status: 'completed',
+          input: { code: 'await tools.stack_agy_progress.report_progress({ percent: 43, stage: "实现核心" })' },
+          metadata: {
+            toolCalls: [{
+              tool: 'stack_agy_progress_report_progress',
+              status: 'completed',
+              input: { percent: 43, stage: '实现核心' }
+            }]
+          },
+          content: []
+        }
+      })
+    }
+  ], { active: false });
+  assert.equal(nestedProgress.summary.progress, 43);
+  const progressItem = nestedProgress.items.find((it) => it.kind === 'progress');
+  assert.equal(progressItem?.title, '43% · 实现核心');
+  // 纯嵌套进度调用的 execute 外层不再重复生成 other 条目
+  assert.equal(nestedProgress.items.filter((it) => it.kind === 'other').length, 0);
+
+  const nestedTodo = parseOpenCodeSession(row, messages, [
+    ...baseParts,
+    {
+      message_id: 'msg_2', ordinal: 0, type: 'tool', time_created: 1797310330000,
+      data: JSON.stringify({
+        name: 'execute',
+        state: {
+          status: 'completed',
+          input: { code: 'await tools.todowrite({ todos: [...] })' },
+          metadata: {
+            toolCalls: [{
+              tool: 'todowrite',
+              status: 'completed',
+              input: {
+                todos: [
+                  { content: 'A', status: 'completed' },
+                  { content: 'B', status: 'in_progress' },
+                  { content: 'C', status: 'pending' }
+                ]
+              }
+            }]
+          },
+          content: []
+        }
+      })
+    }
+  ], { active: false });
+  assert.equal(nestedTodo.summary.progress, 50);
+  assert.equal(nestedTodo.items.find((it) => it.kind === 'progress')?.title, '50%');
 });
 
 function piLines(extra) {
@@ -659,6 +721,58 @@ test('syncGlobalProgress 仅同步已存在的 CLI 目录并支持关闭时精�
     assert.equal(custom.targets.codex.status, 'skipped');
     assert.equal(custom.targets.pi.status, 'skipped');
     assert.ok(fs.readFileSync(customFile, 'utf8').includes(PROGRESS_BLOCK_START));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('syncGlobalProgress 自动写入并清理 opencode.json 的 mcp.servers.stack_agy_progress', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-oc-mcp-sync-'));
+  try {
+    const env = isolatedEnv(tmp);
+    const ocDir = path.join(env.XDG_CONFIG_HOME, 'opencode');
+    fs.mkdirSync(ocDir, { recursive: true });
+    fs.writeFileSync(path.join(ocDir, 'AGENTS.md'), '# OpenCode 规则\n', 'utf8');
+    const cfgFile = path.join(ocDir, 'opencode.json');
+    fs.writeFileSync(cfgFile, JSON.stringify({
+      theme: 'dark',
+      mcp: { servers: { other: { type: 'local', command: ['node', 'other.mjs'] } } }
+    }, null, 2) + '\n', 'utf8');
+    const customMcpPath = path.join(tmp, 'custom-progress-mcp.mjs');
+
+    const on = syncGlobalProgress({ enabled: true, env, progressMcpPath: customMcpPath });
+    assert.equal(on.targets.opencode.status, 'synced');
+    const onCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    assert.equal(onCfg.theme, 'dark');
+    assert.deepEqual(onCfg.mcp.servers.other, { type: 'local', command: ['node', 'other.mjs'] });
+    assert.deepEqual(onCfg.mcp.servers[PROGRESS_MCP_SERVER_NAME], {
+      type: 'local',
+      command: ['node', customMcpPath]
+    });
+
+    // 幂等重复开启
+    syncGlobalProgress({ enabled: true, env, progressMcpPath: customMcpPath });
+    const onAgain = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    assert.equal(onAgain.mcp.servers[PROGRESS_MCP_SERVER_NAME].command[1], customMcpPath);
+
+    const off = syncGlobalProgress({ enabled: false, env });
+    assert.equal(off.targets.opencode.status, 'removed');
+    const offCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    assert.equal(offCfg.theme, 'dark');
+    assert.equal('stack_agy_progress' in offCfg.mcp.servers, false);
+    assert.deepEqual(offCfg.mcp.servers.other, { type: 'local', command: ['node', 'other.mjs'] });
+
+    // 只有受控条目时，关闭后清理空的 mcp/servers 层级
+    const soloDir = path.join(tmp, 'solo-opencode');
+    fs.mkdirSync(soloDir, { recursive: true });
+    const soloAgents = path.join(soloDir, 'AGENTS.md');
+    fs.writeFileSync(soloAgents, '# solo\n', 'utf8');
+    const soloCfg = path.join(soloDir, 'opencode.json');
+    fs.writeFileSync(soloCfg, JSON.stringify({ theme: 'light' }, null, 2) + '\n', 'utf8');
+    syncGlobalProgress({ enabled: true, env, targets: { opencode: soloAgents }, progressMcpPath: customMcpPath });
+    assert.ok(JSON.parse(fs.readFileSync(soloCfg, 'utf8')).mcp.servers[PROGRESS_MCP_SERVER_NAME]);
+    syncGlobalProgress({ enabled: false, env, targets: { opencode: soloAgents } });
+    assert.deepEqual(JSON.parse(fs.readFileSync(soloCfg, 'utf8')), { theme: 'light' });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

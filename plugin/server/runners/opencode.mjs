@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { clip, PREVIEW_CHARS, FULL_CHARS, STALE_MS, taskTitle } from '../codex-sessions.mjs';
 import { previewSessionFile, previewWorkspaceFile } from '../file-preview.mjs';
 import { scanWorkspaceFiles } from '../workspace-files.mjs';
-import { calcChecklistProgress, extractTextProgress } from '../progress.mjs';
+import { calcChecklistProgress, computeTokenMetrics, extractTextProgress } from '../progress.mjs';
 import { loadOpenCodeContextLimits, lookupContextWindow, RUNNER_META, redactText, resolveBinary } from './registry.mjs';
 
 export function resolveOpenCodeDb(env = process.env) {
@@ -92,6 +92,7 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
   let model = String(sessionRow.model || '');
   let agent = String(sessionRow.agent || '');
   let elapsedMs = 0;
+  let llmDurationMs = 0;
   let progress = null;
   let context = null;
   let compactions = 0;
@@ -169,6 +170,13 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
       if (mdata.time?.created && mdata.time?.completed && mdata.time.completed >= mdata.time.created) {
         elapsedMs += (mdata.time.completed - mdata.time.created);
       }
+      if (mdata.time?.completed) {
+        const genStart = Number(mdata.time.firstToken || mdata.time.created);
+        const genEnd = Number(mdata.time.completed);
+        if (Number.isFinite(genStart) && Number.isFinite(genEnd) && genEnd >= genStart) {
+          llmDurationMs += Math.max(0, genEnd - genStart);
+        }
+      }
       if (mdata.tokens && typeof mdata.tokens === 'object') {
         const used = Number(mdata.tokens.input || 0) + Number(mdata.tokens.cache?.read || 0) + Number(mdata.tokens.cache?.write || 0);
         if (used > 0) {
@@ -195,6 +203,39 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
           const status = state.status === 'error' ? 'failed' : (state.status || 'completed');
           const dur = (state.time?.end && state.time?.start) ? Math.max(0, state.time.end - state.time.start) : null;
           const outText = extractToolOutput(state);
+          // OpenCode 2.x 通过 execute（Codemode REPL）调用 MCP 工具，真实调用记录在 state.metadata.toolCalls 中
+          const nestedCalls = Array.isArray(state.metadata?.toolCalls)
+            ? state.metadata.toolCalls
+            : (Array.isArray(state.metadata?.metadata?.toolCalls) ? state.metadata.metadata.toolCalls : []);
+          let nestedProgressOnly = false;
+          if (nestedCalls.length) {
+            let progressHits = 0;
+            for (const nc of nestedCalls) {
+              const ncName = String(nc?.tool || '').toLowerCase();
+              const ncStatus = nc?.status === 'error' ? 'failed' : (nc?.status || status);
+              const ncInput = nc?.input && typeof nc.input === 'object' ? nc.input : {};
+              if (ncName.includes('report_progress')) {
+                counts.mcp += 1;
+                progressHits += 1;
+                const pct = Number(ncInput.percent);
+                if (ncStatus !== 'failed' && Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+                  progress = Math.round(pct);
+                  const stage = typeof ncInput.stage === 'string' ? ncInput.stage.trim() : '';
+                  pushItem({ kind: 'progress', ts: pts, status: ncStatus, title: stage ? `${progress}% · ${stage}` : `${progress}%`, full: '' });
+                }
+              } else if (['todowrite', 'todo_write', 'update_plan', 'plan_update'].includes(ncName)) {
+                const list = Array.isArray(ncInput.todos) ? ncInput.todos : Array.isArray(ncInput.plan) ? ncInput.plan : Array.isArray(ncInput.items) ? ncInput.items : null;
+                const pct = calcChecklistProgress(list);
+                if (ncStatus !== 'failed' && pct !== null) {
+                  progress = pct;
+                  progressHits += 1;
+                  pushItem({ kind: 'progress', ts: pts, status: ncStatus, title: `${pct}%`, full: '' });
+                }
+              }
+            }
+            if (progressHits > 0 && progressHits === nestedCalls.length) nestedProgressOnly = true;
+          }
+          if (nestedProgressOnly) continue;
           if (kind === 'progress') {
             counts.mcp += 1;
             const pct = Number(input.percent);
@@ -290,14 +331,28 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
   }
 
   const title = String(sessionRow.title || '').trim() || (firstUserText ? taskTitle(firstUserText) : '(无提示词)');
-  const tokensInput = Number(sessionRow.tokens_input || 0);
-  const tokensOutput = Number(sessionRow.tokens_output || 0);
+  const tokensUncached = Number(sessionRow.tokens_input || 0);
   const tokensCached = Number(sessionRow.tokens_cache_read || 0);
-  const tokensTotal = tokensInput + tokensOutput + Number(sessionRow.tokens_reasoning || 0);
+  const tokensCacheWrite = Number(sessionRow.tokens_cache_write || 0);
+  const tokensOutput = Number(sessionRow.tokens_output || 0);
+  const tokensReasoning = Number(sessionRow.tokens_reasoning || 0);
+  const tokensInput = tokensUncached + tokensCached + tokensCacheWrite;
+  const tokensTotal = tokensInput + tokensOutput + tokensReasoning;
 
   if (!elapsedMs && sessionRow.time_created && sessionRow.time_updated) {
     elapsedMs = Math.max(0, Number(sessionRow.time_updated) - Number(sessionRow.time_created));
   }
+  const tokenMetrics = computeTokenMetrics({
+    input: tokensInput,
+    cached: tokensCached,
+    output: tokensOutput,
+    reasoning: tokensReasoning,
+    total: tokensTotal,
+    genTokens: tokensOutput + tokensReasoning,
+    durationMs: llmDurationMs,
+    fallbackDurationMs: elapsedMs,
+    reported: tokensTotal > 0
+  });
 
   const summary = {
     id: sessionRow.id,
@@ -324,7 +379,7 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
     turns: turns.length,
     currentTurnStartedAt: turns.at(-1)?.startedAt || startedAt,
     counts,
-    tokens: { input: tokensInput, cached: tokensCached, output: tokensOutput, total: tokensTotal, reported: tokensTotal > 0 },
+    tokens: tokenMetrics,
     cost: Number(sessionRow.cost || 0),
     context,
     compactions,

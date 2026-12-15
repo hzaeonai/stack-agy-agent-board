@@ -9,9 +9,9 @@ import type { FileTarget } from './FilePreview';
 import { TaskReader, type ReaderContent } from './TaskReader';
 import logo from '../../plugin/assets/logo.svg?inline';
 import {
-  AlertTriangle, Activity, Bot, Clock3, Folder, X, Gauge, ListChecks, ListTree, SlidersHorizontal, Route, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleDot, Copy, ExternalLink,
+  AlertTriangle, Activity, Bot, Clock3, Database, Folder, X, Gauge, ListChecks, ListTree, SlidersHorizontal, Route, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleDot, Copy, ExternalLink,
   FileCode, Globe, Hash, Image as ImageIcon, Languages, Layers, MessageSquare, PauseCircle, Play, RefreshCw, Search, Settings as Gear,
-  Terminal, User, Users, Wrench, XCircle
+  Terminal, User, Users, Wrench, XCircle, Zap
 } from 'lucide-react';
 import { makeT, pickLang, type Lang, type MsgKey, type T } from './i18n';
 import type { GlobalProgressSync, GlobalProgressSyncTargetStatus, PermissionMode, RunnerFilter, RunnerId, RunnerInfo, SessionDetail, SessionSummary, Settings, Status, TimelineItem } from './types';
@@ -400,10 +400,19 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
   const ctxTokens = context ? numberFormat.format(context.used) : '';
   const ctxLimit = context?.window ? numberFormat.format(context.window) : '';
   const ctxSample = context?.sampledAt ? t('contextSampled', { time: dateTime(context.sampledAt, lang) }) : '';
-  const totalTokens = (s.tokens.reported ?? (s.tokens.total > 0)) ? numberFormat.format(s.tokens.total) : null;
+  const tokens = s.tokens;
+  const fmtTokens = (value?: number) => numberFormat.format(Number(value) || 0);
+  const totalTokens = (tokens.reported ?? (tokens.total > 0)) ? numberFormat.format(tokens.total) : null;
   const compactionCount = s.compactions ?? null;
   const compactions = compactionCount === null ? null : numberFormat.format(compactionCount);
   const turns = s.turns ? numberFormat.format(s.turns) : t('noRecord');
+  const cacheHitRate = typeof tokens.cacheHitRate === 'number' && Number.isFinite(tokens.cacheHitRate) ? tokens.cacheHitRate : null;
+  const tokensPerSec = typeof tokens.tokensPerSec === 'number' && Number.isFinite(tokens.tokensPerSec) ? tokens.tokensPerSec : null;
+  const cacheHitValue = cacheHitRate === null ? null : `${cacheHitRate.toFixed(1)}%`;
+  const speedValue = tokensPerSec === null ? null : `${tokensPerSec.toFixed(1)} tok/s`;
+  const cacheDetail = `${t('tokenCache')} ${fmtTokens(tokens.cached)} / ${t('tokenInput')} ${fmtTokens(tokens.input)}`;
+  const tokenBreakdownText = `${t('tokenInput')} ${fmtTokens(tokens.input)} / ${t('tokenCache')} ${fmtTokens(tokens.cached)} / ${t('tokenOutput')} ${fmtTokens(tokens.output)}`;
+  const turnsStepsText = t('turnsAndSteps', { turns: numberFormat.format(s.turns || 0), steps: numberFormat.format(s.steps ?? 0) });
 
   const latestTurn = detail.turns.at(-1);
   const activityParts = /^([a-z_]+):([\s\S]*)$/.exec(s.lastActivity);
@@ -422,12 +431,18 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
   const recent = detail.items.filter(it => !isTurnMarker(it) && (it.kind !== 'agent' || it.title.trim() || it.preview.trim())).slice(-3).reverse();
   const resultText = s.finalMessage || '';
 
-  const runFields = [
+  const runFields: [string, string][] = [
     [t('runner'), RUNNER_LABELS[s.runner || 'codex']],
     [t('model'), [s.model, s.effort].filter(Boolean).join(' · ')],
     [t('cwd'), s.cwd], [t('started'), dateTime(s.startedAt, lang)],
     [t('elapsed'), s.turns ? fmtDuration(s.elapsedMs) : '—'], [t('sandbox'), [s.sandbox, s.approval].filter(Boolean).join(' · ')],
-    [t('cmds'), String(s.counts.commands)], [t('turns'), turns], [t('compactions'), compactions ?? t('noRecord')],
+    [t('cmds'), String(s.counts.commands)], [t('turns'), turns],
+    [t('turnsAndSteps'), turnsStepsText],
+    [t('cacheHitRate'), cacheHitRate === null ? t('noRecord') : `${cacheHitRate.toFixed(1)}% · ${cacheDetail}`],
+    [t('tokenSpeed'), tokensPerSec === null ? '—' : `${tokensPerSec.toFixed(1)} tok/s`],
+    [t('tokenBreakdown'), tokenBreakdownText],
+    ...(typeof s.cost === 'number' && s.cost > 0 ? [[t('cost'), `$${s.cost.toFixed(4)}`] as [string, string]] : []),
+    [t('compactions'), compactions ?? t('noRecord')],
     [t('totalTokens'), totalTokens ?? t('noRecord')],
     [t('context'), context ? [[ctxTokens, ctxLimit].filter(Boolean).join(' / '), ctxSample].filter(Boolean).join(' · ') : t('noRecord')],
     [t('sourceLabel'), s.panelTask ? t('panel') : t(`srcLong_${s.source}` as MsgKey)], [t('sessionId'), s.id]
@@ -440,6 +455,7 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
           <StatusBadge status={s.status} t={t}/></div>
         <h2 className="detail-title" title={sessionTitle(s, t)}>{sessionTitle(s, t)}</h2>
         <div className="detail-meta"><span title={t('elapsedHint')}><Clock3 size={13}/>{t('workTime', { n: s.turns ? fmtDuration(s.elapsedMs) : '—' })}</span>
+          {(s.turns > 0 || (s.steps ?? 0) > 0) && <span><ListChecks size={13}/>{turnsStepsText}</span>}
           <span>{t('updated')} {dateTime(s.lastEventAt, lang)}</span></div>
       </div>
 
@@ -499,12 +515,15 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
                     {s.context === undefined && <small className="usage-reload">{t('usageReload')}</small>}
                   </div>
                   <div className="usage-stats">
-                    <UsageStat icon={Layers} label={t('compactions')} value={compactions} onClick={compactionCount ? () => openLog('compaction') : undefined}/>
+                    <UsageStat icon={Database} label={t('cacheHitRate')} value={cacheHitValue}
+                      description={cacheHitRate === null ? undefined : cacheDetail}/>
+                    <UsageStat icon={Zap} label={t('tokenSpeed')} value={speedValue}/>
                     <UsageStat icon={MessageSquare} label={t('conversationTurns')} value={s.turns ? turns : null} onClick={s.turns ? () => openLog('all') : undefined}/>
                     <UsageStat icon={ListChecks} label={t('executionSteps')} description={t('stepsScope')}
                       value={s.steps == null ? null : numberFormat.format(s.steps)} onClick={s.steps ? () => openLog('step') : undefined}/>
-                    <UsageStat icon={Hash} label={t('totalTokens')} description={totalTokens ?? undefined}
-                      value={totalTokens === null ? null : compactTokens.format(s.tokens.total)}/>
+                    <UsageStat icon={Layers} label={t('compactions')} value={compactions} onClick={compactionCount ? () => openLog('compaction') : undefined}/>
+                    <UsageStat icon={Hash} label={t('totalTokens')} description={tokenBreakdownText}
+                      value={totalTokens === null ? null : compactTokens.format(tokens.total)}/>
                   </div>
                 </div>
               </section>
