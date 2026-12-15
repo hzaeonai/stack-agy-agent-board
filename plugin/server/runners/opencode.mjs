@@ -353,7 +353,7 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
       if (!row) return null;
       const msgs = db.prepare('SELECT * FROM session_message WHERE session_id = ? ORDER BY seq ASC, time_created ASC').all(id);
       const parts = db.prepare('SELECT * FROM session_part WHERE session_id = ? ORDER BY time_created ASC, ordinal ASC').all(id);
-      return parseOpenCodeSession(row, msgs, parts, { active: activeProcs.has(id), contextLimits: loadOpenCodeContextLimits() });
+      return parseOpenCodeSession(row, msgs, parts, { active: activeProcs.has(id), contextLimits: loadOpenCodeContextLimits(process.env, dbPath) });
     } catch {
       return null;
     } finally {
@@ -455,7 +455,7 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
       try {
         const rows = db.prepare('SELECT * FROM session_v2 WHERE time_updated >= ? ORDER BY time_updated DESC LIMIT 200').all(cutoff);
         const out = [];
-        const contextLimits = loadOpenCodeContextLimits();
+        const contextLimits = loadOpenCodeContextLimits(process.env, dbPath);
         for (const row of rows) {
           if (dispatches && !dispatches.has(row.id)) continue;
           const msgs = db.prepare('SELECT * FROM session_message WHERE session_id = ? ORDER BY seq ASC, time_created ASC').all(row.id);

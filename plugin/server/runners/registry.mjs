@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -199,29 +201,93 @@ export function parsePiContextLimits(config) {
   return map;
 }
 
+export function parseOpenCodeCatalogLimits(catalog) {
+  const map = new Map();
+  const entries = Array.isArray(catalog) ? catalog : (catalog && typeof catalog === 'object' ? Object.values(catalog) : []);
+  for (const entry of entries) {
+    const fallbackProv = entry?.info?.id || entry?.id || '';
+    const models = entry?.models;
+    if (!models) continue;
+    const list = Array.isArray(models) ? models : Object.values(models);
+    for (const m of list) {
+      const ctx = Number(m?.limit?.context || m?.contextWindow || 0);
+      if (ctx <= 0) continue;
+      const id = String(m?.modelID || m?.id || '').trim();
+      if (!id) continue;
+      const prov = String(m?.providerID || fallbackProv || '').trim();
+      if (prov) map.set(`${prov}/${id}`, ctx);
+      if (!map.has(id)) map.set(id, ctx);
+    }
+  }
+  return map;
+}
+
 const jsonLimitCache = new Map();
+const catalogLimitCache = new Map();
+
 function readCachedLimits(file, parser) {
   try {
     const st = fs.statSync(file);
     const stamp = `${st.size}:${st.mtimeMs}`;
     const hit = jsonLimitCache.get(file);
-    if (hit?.stamp === stamp) return hit.map;
+    if (hit?.stamp === stamp) return { stamp, map: hit.map };
     const map = parser(JSON.parse(fs.readFileSync(file, 'utf8')));
     jsonLimitCache.set(file, { stamp, map });
-    return map;
+    return { stamp, map };
   } catch {
-    return new Map();
+    return { stamp: '', map: new Map() };
   }
 }
 
-export function loadOpenCodeContextLimits(env = process.env) {
-  const xdg = String(env.XDG_CONFIG_HOME || '').trim() || path.join(os.homedir(), '.config');
-  return readCachedLimits(path.join(xdg, 'opencode', 'opencode.json'), parseOpenCodeContextLimits);
+function readOpenCodeCatalogLimits(dbPath) {
+  if (!dbPath || !fs.existsSync(dbPath)) return new Map();
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const metaRow = db.prepare("SELECT key, value FROM kv WHERE key LIKE 'models-dev:%:catalog:meta' ORDER BY key DESC LIMIT 1").get();
+    let stamp = '';
+    if (metaRow?.value) {
+      try {
+        const meta = JSON.parse(metaRow.value);
+        stamp = `${metaRow.key}:${meta.digest || meta.updatedAt || ''}`;
+      } catch { /* ignore */ }
+    }
+    const cached = catalogLimitCache.get(dbPath);
+    if (stamp && cached?.stamp === stamp) return cached.map;
+
+    const row = db.prepare("SELECT key, value FROM kv WHERE key LIKE 'models-dev:%:catalog' ORDER BY key DESC LIMIT 1").get();
+    if (!row?.value) return new Map();
+    const obj = JSON.parse(row.value);
+    const finalStamp = stamp || `${row.key}:${obj.digest || obj.updatedAt || ''}`;
+    if (cached?.stamp === finalStamp) return cached.map;
+    if (typeof obj.base !== 'string' || !obj.base) return new Map();
+
+    const rawJson = zlib.gunzipSync(Buffer.from(obj.base, 'base64')).toString('utf8');
+    const map = parseOpenCodeCatalogLimits(JSON.parse(rawJson));
+    catalogLimitCache.set(dbPath, { stamp: finalStamp, map });
+    return map;
+  } catch {
+    return new Map();
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+export function loadOpenCodeContextLimits(env = process.env, dbPath = '') {
+  const xdgConfig = String(env.XDG_CONFIG_HOME || '').trim() || path.join(os.homedir(), '.config');
+  const resolvedDb = dbPath
+    || String(env.STACK_AGY_OPENCODE_DB || '').trim()
+    || path.join(String(env.XDG_DATA_HOME || '').trim() || path.join(os.homedir(), '.local', 'share'), 'opencode', 'opencode.db');
+  const builtin = readOpenCodeCatalogLimits(resolvedDb);
+  const custom = readCachedLimits(path.join(xdgConfig, 'opencode', 'opencode.json'), parseOpenCodeContextLimits).map;
+  if (!builtin.size) return custom;
+  if (!custom.size) return builtin;
+  return new Map([...builtin, ...custom]);
 }
 
 export function loadPiContextLimits(env = process.env) {
   const dir = String(env.PI_CODING_AGENT_DIR || '').trim() || path.join(os.homedir(), '.pi', 'agent');
-  return readCachedLimits(path.join(dir, 'models.json'), parsePiContextLimits);
+  return readCachedLimits(path.join(dir, 'models.json'), parsePiContextLimits).map;
 }
 
 export function lookupContextWindow(limits, model) {

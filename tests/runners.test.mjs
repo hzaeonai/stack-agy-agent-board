@@ -3,17 +3,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
+import { DatabaseSync } from 'node:sqlite';
 import { parseOpenCodeSession } from '../plugin/server/runners/opencode.mjs';
 import { parsePiJsonl } from '../plugin/server/runners/pi.mjs';
 import {
+  loadOpenCodeContextLimits,
+  lookupContextWindow,
   parseCodexModelsFromConfig,
+  parseOpenCodeCatalogLimits,
   parseOpenCodeContextLimits,
   parseOpenCodeModelsOutput,
   parsePiContextLimits,
   parsePiModelsOutput,
   parseTaskKey
 } from '../plugin/server/runners/registry.mjs';
-import { readDispatch } from '../plugin/server/dispatches.mjs';
+import { createDispatchIndex, readDispatch } from '../plugin/server/dispatches.mjs';
 
 test('parseOpenCodeSession 归一化消息、工具调用与费用', () => {
   const now = 1797310325000;
@@ -141,4 +146,75 @@ test('readDispatch 识别三种 CLI 外部派单与 parseTaskKey', () => {
 
   assert.deepEqual(parseTaskKey('pi:01a24e42-66c0-73c3-9a09-5bb2129f5d58'), { runner: 'pi', id: '01a24e42-66c0-73c3-9a09-5bb2129f5d58' });
   assert.deepEqual(parseTaskKey('ses_abc123456'), { runner: 'opencode', id: 'ses_abc123456' });
+});
+
+test('createDispatchIndex 兜底关联纯文本模式的 opencode run 任务', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-dispatch-'));
+  try {
+    const convDir = path.join(tmp, 'conversations');
+    const convId = '11111111-2222-3333-4444-555555555555';
+    const taskDir = path.join(tmp, 'brain', convId, '.system_generated', 'tasks');
+    fs.mkdirSync(convDir, { recursive: true });
+    fs.mkdirSync(taskDir, { recursive: true });
+
+    const convDb = new DatabaseSync(path.join(convDir, `${convId}.db`));
+    convDb.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)');
+    const payload = Buffer.from(JSON.stringify({
+      tool: 'run_command',
+      CommandLine: 'opencode run -m opencode/deepseek-v4.1-flash-free --auto --archived --title "Harnex M4.1 连接器双模式透传" "执行切片"',
+      toolSummary: 'opencode 派活 M4.1：连接器双模式透传'
+    }));
+    convDb.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (10, 132, ?)').run(payload);
+    convDb.close();
+
+    fs.writeFileSync(path.join(taskDir, 'task-10.log'), '> build · deepseek-v4.1-flash-free\n无 session id 的纯文本输出\n', 'utf8');
+
+    const ocDbPath = path.join(tmp, 'opencode.db');
+    const ocDb = new DatabaseSync(ocDbPath);
+    ocDb.exec('CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER)');
+    ocDb.prepare('INSERT INTO session_v2 (id, title, directory, time_created) VALUES (?, ?, ?, ?)')
+      .run('ses_textmode_12345', 'Harnex M4.1 连接器双模式透传', '/tmp/harnex', Date.now());
+    ocDb.close();
+
+    const index = createDispatchIndex(convDir, ocDbPath)();
+    assert.equal(index.opencode.get('ses_textmode_12345'), 'opencode 派活 M4.1：连接器双模式透传');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('loadOpenCodeContextLimits 合并内置 models-dev 目录与自定义 opencode.json', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-oc-limits-'));
+  try {
+    const ocDbPath = path.join(tmp, 'opencode.db');
+    const db = new DatabaseSync(ocDbPath);
+    db.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT)');
+    const catalog = [
+      {
+        info: { id: 'opencode' },
+        models: [
+          { id: 'deepseek-v4.1-flash-free', providerID: 'opencode', limit: { context: 200000, output: 32000 } }
+        ]
+      }
+    ];
+    const base = zlib.gzipSync(Buffer.from(JSON.stringify(catalog), 'utf8')).toString('base64');
+    db.prepare('INSERT INTO kv (key, value) VALUES (?, ?)').run('models-dev:v7:catalog:meta', JSON.stringify({ digest: 'd1', updatedAt: 1 }));
+    db.prepare('INSERT INTO kv (key, value) VALUES (?, ?)').run('models-dev:v7:catalog', JSON.stringify({ digest: 'd1', base }));
+    db.close();
+
+    const cfgDir = path.join(tmp, 'cfg', 'opencode');
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(path.join(cfgDir, 'opencode.json'), JSON.stringify({
+      providers: {
+        'haier-test': { models: { 'DeepSeek-V4-Flash': { limit: { context: 307200 } } } }
+      }
+    }));
+
+    const limits = loadOpenCodeContextLimits({ XDG_CONFIG_HOME: path.join(tmp, 'cfg') }, ocDbPath);
+    assert.equal(lookupContextWindow(limits, 'opencode/deepseek-v4.1-flash-free'), 200000);
+    assert.equal(lookupContextWindow(limits, 'haier-test/DeepSeek-V4-Flash'), 307200);
+    assert.equal(parseOpenCodeCatalogLimits(catalog).get('opencode/deepseek-v4.1-flash-free'), 200000);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

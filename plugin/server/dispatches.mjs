@@ -3,12 +3,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { resolveOpenCodeDb } from './runners/opencode.mjs';
 
 const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const codexPlainId = new RegExp('OpenAI Codex[^\\x00]{0,1400}?\\bsession id:\\s*(' + UUID + ')', 'i');
 const codexJsonId = new RegExp('"type"\\s*:\\s*"thread\\.started"\\s*,\\s*"thread_id"\\s*:\\s*"(' + UUID + ')"', 'i');
 const opencodeIdRe = /\b(ses_[A-Za-z0-9_-]{8,})\b/;
 const piArgIdRe = new RegExp('(?:--session-id|--session)\\s+(' + UUID + ')', 'i');
+
+function extractCliFlagValue(cmd, flag) {
+  const re = new RegExp(`(?:^|\\s)${flag}(?:=|\\s+)(?:"((?:\\\\.|[^"\\\\])*)"|'([^']*)'|([^\\s;|&]+))`);
+  const m = re.exec(cmd);
+  if (!m) return '';
+  if (m[1] !== undefined) return m[1].replace(/\\(["\\$`])/g, '$1').trim();
+  return (m[2] ?? m[3] ?? '').trim();
+}
 
 function detectRunnerFromCmd(cmd) {
   const trimmed = cmd.trim();
@@ -41,7 +50,8 @@ function readLaunch(payload) {
   try {
     title = label ? JSON.parse(label[1]).replace(/^(?:后台运行|启动|调用|运行)\s*(?:Codex|OpenCode|Pi)\s*(?:执行\s*)?/i, '').trim() : '';
   } catch { /* optional title */ }
-  return { runner, cmd, id, title: title.slice(0, 72) };
+  const ocTitle = runner === 'opencode' ? extractCliFlagValue(cmd, '--title') : '';
+  return { runner, cmd, id, title: title.slice(0, 72), ocTitle };
 }
 
 export function readDispatch(payload) {
@@ -65,11 +75,54 @@ function readTaskLogId(runner, cmd, file) {
   }
 }
 
-export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini', 'antigravity', 'conversations')) {
+function readOpenCodeSessions(dbPath) {
+  if (!dbPath || !fs.existsSync(dbPath)) return [];
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    return db.prepare('SELECT id, title, directory, time_created FROM session_v2 ORDER BY time_created DESC LIMIT 500').all();
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+function matchOpenCodeSession(launch, logFile, sessions, usedIds) {
+  const stat = fs.statSync(logFile, { throwIfNoEntry: false });
+  const logTs = stat ? (stat.birthtimeMs || stat.ctimeMs || stat.mtimeMs || 0) : 0;
+
+  if (launch.ocTitle) {
+    const candidates = sessions.filter((s) => !usedIds.has(s.id) && String(s.title || '').trim() === launch.ocTitle);
+    if (candidates.length === 1) return candidates[0].id;
+    if (candidates.length > 1) {
+      if (logTs > 0) {
+        candidates.sort((a, b) => Math.abs((a.time_created || 0) - logTs) - Math.abs((b.time_created || 0) - logTs));
+      }
+      return candidates[0].id;
+    }
+  }
+
+  if (logTs > 0) {
+    const nearby = sessions.filter((s) => !usedIds.has(s.id) && s.time_created >= logTs - 15000 && s.time_created <= logTs + 60000);
+    if (nearby.length === 1) return nearby[0].id;
+    if (nearby.length > 1) {
+      const byDir = nearby.filter((s) => s.directory && launch.cmd.includes(s.directory));
+      if (byDir.length === 1) return byDir[0].id;
+      const pool = byDir.length ? byDir : nearby;
+      pool.sort((a, b) => Math.abs((a.time_created || 0) - logTs) - Math.abs((b.time_created || 0) - logTs));
+      return pool[0].id;
+    }
+  }
+  return '';
+}
+
+export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini', 'antigravity', 'conversations'), opencodeDbPath = resolveOpenCodeDb()) {
   const databases = new Map();
   const brain = path.join(directory, '..', 'brain');
   return () => {
     const result = { codex: new Map(), opencode: new Map(), pi: new Map() };
+    const unresolvedOpenCode = [];
     let entries;
     try { entries = fs.readdirSync(directory); } catch (error) { if (error.code === 'ENOENT') return result; throw error; }
     for (const name of entries.filter((f) => /^[a-f0-9-]{36}\.db$/i.test(f))) {
@@ -102,8 +155,23 @@ export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini
       }
       const taskLogs = path.join(brain, path.basename(name, '.db'), '.system_generated', 'tasks');
       for (const launch of cached.launches) {
-        const id = launch.id || readTaskLogId(launch.runner, launch.cmd, path.join(taskLogs, 'task-' + launch.step + '.log'));
+        const logFile = path.join(taskLogs, 'task-' + launch.step + '.log');
+        const id = launch.id || readTaskLogId(launch.runner, launch.cmd, logFile);
         if (id && result[launch.runner]) result[launch.runner].set(id, launch.title);
+        else if (!id && launch.runner === 'opencode') unresolvedOpenCode.push({ launch, logFile });
+      }
+    }
+    if (unresolvedOpenCode.length) {
+      const sessions = readOpenCodeSessions(opencodeDbPath);
+      if (sessions.length) {
+        const usedIds = new Set(result.opencode.keys());
+        for (const { launch, logFile } of unresolvedOpenCode) {
+          const matchedId = matchOpenCodeSession(launch, logFile, sessions, usedIds);
+          if (matchedId) {
+            usedIds.add(matchedId);
+            result.opencode.set(matchedId, launch.title || launch.ocTitle);
+          }
+        }
       }
     }
     return result;
