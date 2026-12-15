@@ -433,11 +433,12 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
 
   const runFields: [string, string][] = [
     [t('runner'), RUNNER_LABELS[s.runner || 'codex']],
+    ...(s.agentNickname ? [[t('agentRole'), s.agentNickname] as [string, string]] : []),
     [t('model'), [s.model, s.effort].filter(Boolean).join(' · ')],
     [t('cwd'), s.cwd], [t('started'), dateTime(s.startedAt, lang)],
     [t('elapsed'), s.turns ? fmtDuration(s.elapsedMs) : '—'], [t('sandbox'), [s.sandbox, s.approval].filter(Boolean).join(' · ')],
-    [t('cmds'), String(s.counts.commands)], [t('turns'), turns],
-    [t('turnsAndSteps'), turnsStepsText],
+    [t('cmds'), String(s.counts.commands)],
+    [t('turnsAndStepsLabel'), turnsStepsText],
     [t('cacheHitRate'), cacheHitRate === null ? t('noRecord') : `${cacheHitRate.toFixed(1)}% · ${cacheDetail}`],
     [t('tokenSpeed'), tokensPerSec === null ? '—' : `${tokensPerSec.toFixed(1)} tok/s`],
     [t('tokenBreakdown'), tokenBreakdownText],
@@ -445,7 +446,8 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
     [t('compactions'), compactions ?? t('noRecord')],
     [t('totalTokens'), totalTokens ?? t('noRecord')],
     [t('context'), context ? [[ctxTokens, ctxLimit].filter(Boolean).join(' / '), ctxSample].filter(Boolean).join(' · ') : t('noRecord')],
-    [t('sourceLabel'), s.panelTask ? t('panel') : t(`srcLong_${s.source}` as MsgKey)], [t('sessionId'), s.id]
+    [t('sourceLabel'), s.panelTask ? t('panel') : (s.source === 'exec' ? `${RUNNER_LABELS[s.runner || 'codex']} · ${t('srcLong_exec')}` : t(`srcLong_${s.source}` as MsgKey))],
+    [t('sessionId'), s.id]
   ];
   return (
     <div className="detail">
@@ -629,7 +631,6 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
               {(label === t('sessionId') || (label === t('cwd') && value)) && <button className="btn icon" aria-label={label === t('cwd') ? t('copyPath') : t('copyId')} onClick={() => void copy(value)}><Copy size={13} /></button>}
             </dd></div>)}
           </dl></div> : promptError ? <p className="state danger">{promptError}<button className="btn" onClick={() => setPromptError('')}>{t('retry')}</button></p> : prompt === null ? <p className="muted">{t('loading')}</p> : <pre className="original">{prompt || t('noPrompt')}</pre>}
-          {s.agentNickname && <p>{s.agentNickname}</p>}
         </div></div>
       )}
       {detail.control && <TaskComposer app={app} t={t} cwd={s.cwd} runner={s.runner || 'codex'} id={s.id} control={detail.control}
