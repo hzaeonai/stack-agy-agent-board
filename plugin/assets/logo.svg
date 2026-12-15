@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <style>
+    .mark { stroke: #202124; }
+    @media (prefers-color-scheme: dark) {
+      .mark { stroke: #f3f4f6; }
+    }
+  </style>
+  <g class="mark" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M66 20 H36 C26 20 20 26 20 36 V92 C20 102 26 108 36 108 H92 C102 108 108 102 108 92 V62" />
+    <path d="M40 64 L54 77 L40 90" />
+    <path d="M64 64 L108 20" />
+    <path d="M82 20 H108 V46" />
+  </g>
+</svg>

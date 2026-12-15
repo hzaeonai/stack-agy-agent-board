@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "board": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/bin/run-node.sh",
+        "${PLUGIN_ROOT}/server/index.mjs",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

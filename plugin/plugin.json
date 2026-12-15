@@ -1,0 +1,15 @@
+{
+  "name": "stack-agy-agent-board",
+  "displayName": "代理任务",
+  "version": "0.1.0",
+  "description": "在 Antigravity 中统一派发和追踪 Codex、OpenCode 与 Pi 任务，查看实时进度、执行日志、文件变更和最终回复。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "whizzy"
+  },
+  "suggestedPrompts": [
+    "打开代理任务看板",
+    "派发一个任务给 OpenCode 或 Pi",
+    "查看最近派发任务的执行进度"
+  ]
+}

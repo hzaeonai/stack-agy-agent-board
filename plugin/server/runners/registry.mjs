@@ -1,0 +1,184 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export const RUNNER_IDS = ['codex', 'opencode', 'pi'];
+
+export const RUNNER_META = {
+  codex: {
+    id: 'codex',
+    label: 'Codex',
+    envKey: 'STACK_AGY_CODEX_BIN',
+    binName: 'codex',
+    capabilities: { steer: true, queue: true, stop: false, teamMode: true, model: true, agent: false, thinking: false, worktree: false }
+  },
+  opencode: {
+    id: 'opencode',
+    label: 'OpenCode',
+    envKey: 'STACK_AGY_OPENCODE_BIN',
+    binName: 'opencode',
+    capabilities: { steer: false, queue: true, stop: true, teamMode: false, model: true, agent: true, thinking: false, worktree: true }
+  },
+  pi: {
+    id: 'pi',
+    label: 'Pi',
+    envKey: 'STACK_AGY_PI_BIN',
+    binName: 'pi',
+    capabilities: { steer: false, queue: true, stop: true, teamMode: false, model: true, agent: false, thinking: true, worktree: false }
+  }
+};
+
+export function isValidRunner(runner) {
+  return RUNNER_IDS.includes(runner);
+}
+
+export function resolveBinary(binName, envKey, env = process.env) {
+  const override = String(env[envKey] || '').trim();
+  if (override) {
+    return { command: override, available: fs.existsSync(override) || !override.includes('/') };
+  }
+  const home = os.homedir();
+  const candidates = [
+    `/opt/homebrew/bin/${binName}`,
+    `/usr/local/bin/${binName}`,
+    path.join(home, '.local', 'bin', binName),
+    path.join(home, '.bun', 'bin', binName),
+    path.join(home, '.volta', 'bin', binName),
+    path.join(home, '.npm-global', 'bin', binName)
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return { command: c, available: true };
+  }
+  const pathDirs = String(env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const full = path.join(dir, binName);
+    if (fs.existsSync(full)) return { command: full, available: true };
+  }
+  return { command: binName, available: false };
+}
+
+export function detectRunners(env = process.env) {
+  return RUNNER_IDS.map((id) => {
+    const meta = RUNNER_META[id];
+    const resolved = resolveBinary(meta.binName, meta.envKey, env);
+    return {
+      id,
+      label: meta.label,
+      command: resolved.command,
+      available: resolved.available,
+      capabilities: meta.capabilities
+    };
+  });
+}
+
+export function taskKey(runner, id) {
+  return `${runner}:${String(id || '').trim()}`;
+}
+
+export function parseTaskKey(raw, fallbackRunner = 'codex') {
+  const text = String(raw || '').trim();
+  const idx = text.indexOf(':');
+  if (idx > 0) {
+    const maybe = text.slice(0, idx).toLowerCase();
+    if (isValidRunner(maybe)) return { runner: maybe, id: text.slice(idx + 1) };
+  }
+  if (/^ses_/i.test(text)) return { runner: 'opencode', id: text };
+  return { runner: fallbackRunner, id: text };
+}
+
+export function redactText(value) {
+  return String(value ?? '')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [redacted]')
+    .replace(/(\b(?:[\w-]*[_-])?(?:password|passwd|api[_-]?key|access[_-]?token|auth[_-]?token|secret)["']?\s*[:=]\s*)("[^"\n]*"|'[^'\n]*'|[^\s,;}]+)/gi, '$1[redacted]')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,})\b/g, '[redacted]');
+}
+
+function expandHome(p) {
+  if (!p) return '';
+  return p.startsWith('~/') ? path.join(os.homedir(), p.slice(2)) : p;
+}
+
+export function parseCodexModelsFromConfig(codexHome) {
+  const configPath = path.join(codexHome, 'config.toml');
+  let defaultModel = '';
+  const models = new Set();
+  if (fs.existsSync(configPath)) {
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const mDefault = /^\s*model\s*=\s*"([^"]+)"/m.exec(raw);
+    if (mDefault) { defaultModel = mDefault[1].trim(); models.add(defaultModel); }
+    for (const m of raw.matchAll(/^\s*model\s*=\s*"([^"]+)"/gm)) {
+      if (m[1]?.trim()) models.add(m[1].trim());
+    }
+    const mCat = /^\s*model_catalog_json\s*=\s*"([^"]+)"/m.exec(raw);
+    const catalogPath = expandHome(mCat?.[1]?.trim() || '') || path.join(codexHome, 'models.json');
+    if (catalogPath && fs.existsSync(catalogPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
+        const arr = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.models) ? parsed.models : []);
+        for (const item of arr) {
+          const id = typeof item === 'string' ? item : (item?.slug || item?.id || item?.name || '');
+          if (id && typeof id === 'string') models.add(id.trim());
+        }
+      } catch { /* ignore invalid catalog */ }
+    }
+  }
+  return { defaultModel, models: [...models] };
+}
+
+export function parseOpenCodeModelsOutput(stdout) {
+  const models = [];
+  for (const line of String(stdout || '').split('\n')) {
+    const s = line.trim();
+    if (!s || /\s/.test(s) || s.startsWith('─')) continue;
+    if (s.includes('/')) models.push(s);
+  }
+  return { defaultModel: '', models: [...new Set(models)] };
+}
+
+export function parsePiModelsOutput(stdout) {
+  const models = [];
+  for (const line of String(stdout || '').split('\n')) {
+    const s = line.trim();
+    if (!s) continue;
+    const cols = s.split(/\s+/);
+    if (cols.length < 2) continue;
+    if (cols[0].toLowerCase() === 'provider' && cols[1].toLowerCase() === 'model') continue;
+    models.push(`${cols[0]}/${cols[1]}`);
+  }
+  return { defaultModel: '', models: [...new Set(models)] };
+}
+
+const modelCache = new Map();
+
+export async function listRunnerModels(runner, env = process.env) {
+  if (!isValidRunner(runner)) return { runner, defaultModel: '', models: [] };
+  const cached = modelCache.get(runner);
+  if (cached && Date.now() - cached.at < 60000) return cached.data;
+
+  let data = { runner, defaultModel: '', models: [] };
+  try {
+    if (runner === 'codex') {
+      const codexHome = String(env.CODEX_HOME || '').trim() || path.join(os.homedir(), '.codex');
+      data = { runner, ...parseCodexModelsFromConfig(codexHome) };
+    } else if (runner === 'opencode') {
+      const { command, available } = resolveBinary('opencode', 'STACK_AGY_OPENCODE_BIN', env);
+      if (available) {
+        const { stdout } = await execFileAsync(command, ['models'], { timeout: 6000, env });
+        data = { runner, ...parseOpenCodeModelsOutput(stdout) };
+      }
+    } else if (runner === 'pi') {
+      const { command, available } = resolveBinary('pi', 'STACK_AGY_PI_BIN', env);
+      if (available) {
+        const { stdout } = await execFileAsync(command, ['--list-models'], { timeout: 6000, env });
+        data = { runner, ...parsePiModelsOutput(stdout) };
+      }
+    }
+  } catch { /* fallback to empty list */ }
+
+  modelCache.set(runner, { at: Date.now(), data });
+  return data;
+}
