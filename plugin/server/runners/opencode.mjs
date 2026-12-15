@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { clip, PREVIEW_CHARS, FULL_CHARS, STALE_MS, taskTitle } from '../codex-sessions.mjs';
 import { previewSessionFile, previewWorkspaceFile } from '../file-preview.mjs';
 import { scanWorkspaceFiles } from '../workspace-files.mjs';
-import { RUNNER_META, redactText, resolveBinary } from './registry.mjs';
+import { loadOpenCodeContextLimits, lookupContextWindow, RUNNER_META, redactText, resolveBinary } from './registry.mjs';
 
 export function resolveOpenCodeDb(env = process.env) {
   const override = String(env.STACK_AGY_OPENCODE_DB || '').trim();
@@ -62,7 +62,7 @@ function extractFilePaths(input) {
   return out;
 }
 
-export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = [], { active = false, now = Date.now() } = {}) {
+export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = [], { active = false, now = Date.now(), contextLimits = null } = {}) {
   const cwd = String(sessionRow.directory || '');
   const startedAt = isoFromMs(sessionRow.time_created);
   const lastEventAt = isoFromMs(sessionRow.time_updated || sessionRow.time_created);
@@ -170,7 +170,7 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
       if (mdata.tokens && typeof mdata.tokens === 'object') {
         const used = Number(mdata.tokens.input || 0) + Number(mdata.tokens.cache?.read || 0) + Number(mdata.tokens.cache?.write || 0);
         if (used > 0) {
-          context = { used, window: null, sampledAt: endTs || ts };
+          context = { used, window: lookupContextWindow(contextLimits, model), sampledAt: endTs || ts };
         }
       }
       for (const p of parts) {
@@ -353,7 +353,7 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
       if (!row) return null;
       const msgs = db.prepare('SELECT * FROM session_message WHERE session_id = ? ORDER BY seq ASC, time_created ASC').all(id);
       const parts = db.prepare('SELECT * FROM session_part WHERE session_id = ? ORDER BY time_created ASC, ordinal ASC').all(id);
-      return parseOpenCodeSession(row, msgs, parts, { active: activeProcs.has(id) });
+      return parseOpenCodeSession(row, msgs, parts, { active: activeProcs.has(id), contextLimits: loadOpenCodeContextLimits() });
     } catch {
       return null;
     } finally {
@@ -455,11 +455,12 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
       try {
         const rows = db.prepare('SELECT * FROM session_v2 WHERE time_updated >= ? ORDER BY time_updated DESC LIMIT 200').all(cutoff);
         const out = [];
+        const contextLimits = loadOpenCodeContextLimits();
         for (const row of rows) {
           if (dispatches && !dispatches.has(row.id)) continue;
           const msgs = db.prepare('SELECT * FROM session_message WHERE session_id = ? ORDER BY seq ASC, time_created ASC').all(row.id);
           const parts = db.prepare('SELECT * FROM session_part WHERE session_id = ? ORDER BY time_created ASC, ordinal ASC').all(row.id);
-          const parsed = parseOpenCodeSession(row, msgs, parts, { active: activeProcs.has(row.id) });
+          const parsed = parseOpenCodeSession(row, msgs, parts, { active: activeProcs.has(row.id), contextLimits });
           const summary = parsed.summary;
           const customTitle = dispatches?.get(row.id);
           if (customTitle) summary.title = customTitle;

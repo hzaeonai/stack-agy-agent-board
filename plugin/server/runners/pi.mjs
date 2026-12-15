@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { clip, PREVIEW_CHARS, FULL_CHARS, STALE_MS, taskTitle } from '../codex-sessions.mjs';
 import { previewSessionFile, previewWorkspaceFile } from '../file-preview.mjs';
 import { scanWorkspaceFiles } from '../workspace-files.mjs';
-import { RUNNER_META, redactText, resolveBinary } from './registry.mjs';
+import { loadPiContextLimits, lookupContextWindow, RUNNER_META, redactText, resolveBinary } from './registry.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const SESSION_FILE_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:-\d+)?Z?)_([0-9a-f-]{36})\.jsonl$/i;
@@ -58,7 +58,7 @@ export function listPiSessionFiles(sessionsDir, { days = 3, now = Date.now() } =
   return out;
 }
 
-export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active = false, now = Date.now() } = {}) {
+export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active = false, now = Date.now(), contextLimits = null } = {}) {
   const lines = String(rawText || '').split('\n').filter((l) => l.trim());
   const items = [];
   const fullBySeq = new Map();
@@ -181,7 +181,7 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
         totalTokens += Number(msg.usage.totalTokens || 0);
         totalCost += Number(msg.usage.cost?.total || 0);
         const used = Number(msg.usage.input || 0) + Number(msg.usage.cacheRead || 0) + Number(msg.usage.cacheWrite || 0);
-        if (used > 0) context = { used, window: null, sampledAt: ts };
+        if (used > 0) context = { used, window: lookupContextWindow(contextLimits, model), sampledAt: ts };
       }
       if (msg.stopReason) lastStopReason = String(msg.stopReason);
 
@@ -319,7 +319,7 @@ export function createPiRunner({ sessionsDir = resolvePiSessionsDir(), getPermis
     const cached = cache.get(info.file);
     if (cached?.stamp === stamp) return cached.data;
     const raw = fs.readFileSync(info.file, 'utf8');
-    const data = parsePiJsonl(raw, { file: info.file, size: info.size, mtimeMs: info.mtimeMs, active: activeProcs.has(info.id) });
+    const data = parsePiJsonl(raw, { file: info.file, size: info.size, mtimeMs: info.mtimeMs, active: activeProcs.has(info.id), contextLimits: loadPiContextLimits() });
     if (!data.summary.id) data.summary.id = info.id;
     cache.set(info.file, { stamp, data });
     return data;

@@ -152,6 +152,91 @@ export function parsePiModelsOutput(stdout) {
   return { defaultModel: '', models: [...new Set(models)] };
 }
 
+export function parseOpenCodeContextLimits(config) {
+  const map = new Map();
+  if (!config || typeof config !== 'object') return map;
+  const providers = config.providers || config.provider || {};
+  for (const [prov, pval] of Object.entries(providers)) {
+    const models = pval?.models;
+    if (!models) continue;
+    if (Array.isArray(models)) {
+      for (const m of models) {
+        const ctx = Number(m?.limit?.context || m?.contextWindow || 0);
+        const id = m?.modelID || m?.id;
+        if (id && ctx > 0) {
+          map.set(`${prov}/${id}`, ctx);
+          map.set(String(id), ctx);
+        }
+      }
+    } else if (typeof models === 'object') {
+      for (const [key, m] of Object.entries(models)) {
+        const ctx = Number(m?.limit?.context || m?.contextWindow || 0);
+        const id = m?.modelID || m?.id || key;
+        if (ctx > 0) {
+          map.set(`${prov}/${key}`, ctx);
+          map.set(`${prov}/${id}`, ctx);
+          map.set(String(id), ctx);
+        }
+      }
+    }
+  }
+  return map;
+}
+
+export function parsePiContextLimits(config) {
+  const map = new Map();
+  if (!config || typeof config !== 'object') return map;
+  const providers = config.providers || {};
+  for (const [prov, pval] of Object.entries(providers)) {
+    for (const m of pval?.models || []) {
+      const ctx = Number(m?.contextWindow || m?.limit?.context || 0);
+      if (m?.id && ctx > 0) {
+        map.set(`${prov}/${m.id}`, ctx);
+        map.set(String(m.id), ctx);
+      }
+    }
+  }
+  return map;
+}
+
+const jsonLimitCache = new Map();
+function readCachedLimits(file, parser) {
+  try {
+    const st = fs.statSync(file);
+    const stamp = `${st.size}:${st.mtimeMs}`;
+    const hit = jsonLimitCache.get(file);
+    if (hit?.stamp === stamp) return hit.map;
+    const map = parser(JSON.parse(fs.readFileSync(file, 'utf8')));
+    jsonLimitCache.set(file, { stamp, map });
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
+export function loadOpenCodeContextLimits(env = process.env) {
+  const xdg = String(env.XDG_CONFIG_HOME || '').trim() || path.join(os.homedir(), '.config');
+  return readCachedLimits(path.join(xdg, 'opencode', 'opencode.json'), parseOpenCodeContextLimits);
+}
+
+export function loadPiContextLimits(env = process.env) {
+  const dir = String(env.PI_CODING_AGENT_DIR || '').trim() || path.join(os.homedir(), '.pi', 'agent');
+  return readCachedLimits(path.join(dir, 'models.json'), parsePiContextLimits);
+}
+
+export function lookupContextWindow(limits, model) {
+  if (!limits || !model) return null;
+  const raw = String(model).trim();
+  if (!raw) return null;
+  if (limits.has(raw)) return limits.get(raw);
+  const slash = raw.indexOf('/');
+  if (slash > 0) {
+    const shortName = raw.slice(slash + 1);
+    if (limits.has(shortName)) return limits.get(shortName);
+  }
+  return null;
+}
+
 const modelCache = new Map();
 
 export async function listRunnerModels(runner, env = process.env) {

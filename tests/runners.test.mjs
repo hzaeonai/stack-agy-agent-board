@@ -7,7 +7,9 @@ import { parseOpenCodeSession } from '../plugin/server/runners/opencode.mjs';
 import { parsePiJsonl } from '../plugin/server/runners/pi.mjs';
 import {
   parseCodexModelsFromConfig,
+  parseOpenCodeContextLimits,
   parseOpenCodeModelsOutput,
+  parsePiContextLimits,
   parsePiModelsOutput,
   parseTaskKey
 } from '../plugin/server/runners/registry.mjs';
@@ -45,7 +47,8 @@ test('parseOpenCodeSession 归一化消息、工具调用与费用', () => {
     { message_id: 'msg_2', ordinal: 2, type: 'text', time_created: now - 1000, data: JSON.stringify({ type: 'text', text: '已修复并验证通过。' }) }
   ];
 
-  const parsed = parseOpenCodeSession(sessionRow, messages, parts, { active: false, now });
+  const ocLimits = parseOpenCodeContextLimits({ providers: { deepseek: { models: { 'deepseek-flash': { limit: { context: 131072 } } } } } });
+  const parsed = parseOpenCodeSession(sessionRow, messages, parts, { active: false, now, contextLimits: ocLimits });
   assert.equal(parsed.summary.runner, 'opencode');
   assert.equal(parsed.summary.status, 'completed');
   assert.equal(parsed.summary.counts.commands, 1);
@@ -56,6 +59,7 @@ test('parseOpenCodeSession 归一化消息、工具调用与费用', () => {
   assert.equal(parsed.files[0].path, 'src/auth.ts');
   assert.equal(parsed.summary.finalMessage, '已修复并验证通过。');
   assert.equal(parsed.summary.context?.used, 9400);
+  assert.equal(parsed.summary.context?.window, 131072);
   assert.equal(parsed.summary.progress, 100);
   const cmdItem = parsed.items.find((it) => it.kind === 'command');
   assert.ok(parsed.fullBySeq.get(cmdItem.seq).includes('PASS'));
@@ -89,7 +93,8 @@ test('parsePiJsonl 解析模型、thinking、命令与改文件记录', () => {
     })
   ].join('\n');
 
-  const parsed = parsePiJsonl(lines, { active: false });
+  const piLimits = parsePiContextLimits({ providers: { 'haier-test': { models: [{ id: 'DeepSeek-V4-Flash', contextWindow: 307200 }] } } });
+  const parsed = parsePiJsonl(lines, { active: false, contextLimits: piLimits });
   assert.equal(parsed.summary.runner, 'pi');
   assert.equal(parsed.summary.id, '01a24e42-66c0-73c3-9a09-5bb2129f5d58');
   assert.equal(parsed.summary.model, 'haier-test/DeepSeek-V4-Flash');
@@ -100,6 +105,7 @@ test('parsePiJsonl 解析模型、thinking、命令与改文件记录', () => {
   assert.equal(parsed.summary.elapsedMs, 2000);
   assert.equal(parsed.summary.finalMessage, '全部测试已通过。');
   assert.equal(parsed.summary.context?.used, 300);
+  assert.equal(parsed.summary.context?.window, 307200);
   assert.equal(parsed.summary.progress, 100);
 });
 
