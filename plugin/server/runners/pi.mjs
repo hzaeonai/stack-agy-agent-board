@@ -88,6 +88,9 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
   let totalOutput = 0;
   let totalTokens = 0;
   let totalCost = 0;
+  let progress = null;
+  let context = null;
+  let compactions = 0;
 
   const pushItem = (raw) => {
     seq += 1;
@@ -141,6 +144,11 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
       effort = String(row.thinkingLevel || effort);
       continue;
     }
+    if (row.type === 'compaction') {
+      compactions += 1;
+      pushItem({ kind: 'compaction', ts, title: '上下文压缩', full: '' });
+      continue;
+    }
     if (row.type !== 'message' || !row.message) continue;
     const msg = row.message;
     if (msg.role === 'system') continue;
@@ -172,6 +180,8 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
         totalOutput += Number(msg.usage.output || 0);
         totalTokens += Number(msg.usage.totalTokens || 0);
         totalCost += Number(msg.usage.cost?.total || 0);
+        const used = Number(msg.usage.input || 0) + Number(msg.usage.cacheRead || 0) + Number(msg.usage.cacheWrite || 0);
+        if (used > 0) context = { used, window: null, sampledAt: ts };
       }
       if (msg.stopReason) lastStopReason = String(msg.stopReason);
 
@@ -203,7 +213,14 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
       const outText = textFromContent(msg.content);
       const status = msg.isError ? 'failed' : 'completed';
 
-      if (tname === 'bash' || tname === 'powershell') {
+      if (tname.includes('report_progress')) {
+        counts.mcp += 1;
+        const pct = Number(call.input?.percent);
+        if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+          progress = Math.round(pct);
+          pushItem({ kind: 'progress', ts, status, title: `${progress}%`, full: '' });
+        }
+      } else if (tname === 'bash' || tname === 'powershell') {
         counts.commands += 1;
         if (status === 'failed') counts.failedCommands += 1;
         const cmd = String(call.input.command || tname);
@@ -272,14 +289,14 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
     startedAt: startedAt || (mtimeMs ? new Date(mtimeMs).toISOString() : ''),
     lastEventAt: lastEventAt || (mtimeMs ? new Date(mtimeMs).toISOString() : ''),
     elapsedMs,
-    progress: null,
+    progress: progress ?? (status === 'completed' ? 100 : null),
     turns: turns.length,
     currentTurnStartedAt: turns.at(-1)?.startedAt || startedAt,
     counts,
     tokens: { input: totalInput, cached: totalCached, output: totalOutput, total: totalTokens, reported: totalTokens > 0 },
     cost: totalCost,
-    context: null,
-    compactions: 0,
+    context,
+    compactions,
     steps: items.filter((it) => it.step).length,
     lastActivity: lastActivity || title,
     lastActivitySeq,

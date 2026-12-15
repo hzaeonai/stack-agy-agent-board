@@ -32,8 +32,20 @@ function projectBase(cwd) {
   return path.basename(cwd.replace(/\/+$/, '')) || cwd;
 }
 
+function extractToolOutput(state) {
+  if (!state || typeof state !== 'object') return '';
+  if (typeof state.output === 'string' && state.output) return state.output;
+  if (Array.isArray(state.content)) {
+    const joined = state.content.map((c) => (typeof c === 'string' ? c : c?.text || '')).filter(Boolean).join('\n');
+    if (joined) return joined;
+  }
+  if (typeof state.error === 'string' && state.error) return state.error;
+  return '';
+}
+
 function classifyToolKind(name) {
   const n = String(name || '').toLowerCase();
+  if (n.includes('report_progress')) return 'progress';
   if (['shell', 'bash', 'exec', 'terminal', 'run_command'].includes(n)) return 'command';
   if (['edit', 'write', 'patch', 'apply_patch', 'multiedit', 'replace'].includes(n)) return 'file';
   if (n.includes('web') || n.includes('fetch') || n.includes('search')) return 'web';
@@ -78,6 +90,9 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
   let model = String(sessionRow.model || '');
   let agent = String(sessionRow.agent || '');
   let elapsedMs = 0;
+  let progress = null;
+  let context = null;
+  let compactions = 0;
 
   const pushItem = (raw) => {
     seq += 1;
@@ -138,6 +153,12 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
       continue;
     }
 
+    if (msg.type === 'compaction' || mdata.compaction) {
+      compactions += 1;
+      pushItem({ kind: 'compaction', ts, title: '上下文压缩', full: '' });
+      continue;
+    }
+
     if (msg.type === 'assistant') {
       if (!currentTurn) {
         currentTurn = { id: msg.id, number: turns.length + 1, startedAt: ts, endedAt: '', status: 'running', reason: '' };
@@ -145,6 +166,12 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
       }
       if (mdata.time?.created && mdata.time?.completed && mdata.time.completed >= mdata.time.created) {
         elapsedMs += (mdata.time.completed - mdata.time.created);
+      }
+      if (mdata.tokens && typeof mdata.tokens === 'object') {
+        const used = Number(mdata.tokens.input || 0) + Number(mdata.tokens.cache?.read || 0) + Number(mdata.tokens.cache?.write || 0);
+        if (used > 0) {
+          context = { used, window: null, sampledAt: endTs || ts };
+        }
       }
       for (const p of parts) {
         const pd = parseJson(p.data, {}) || {};
@@ -160,18 +187,25 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
           const tname = String(pd.name || 'tool');
           const kind = classifyToolKind(tname);
           const state = pd.state || {};
-          const input = state.input || {};
+          const input = state.input || pd.input || {};
           const status = state.status === 'error' ? 'failed' : (state.status || 'completed');
           const dur = (state.time?.end && state.time?.start) ? Math.max(0, state.time.end - state.time.start) : null;
-          if (kind === 'command') {
+          const outText = extractToolOutput(state);
+          if (kind === 'progress') {
+            counts.mcp += 1;
+            const pct = Number(input.percent);
+            if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+              progress = Math.round(pct);
+              pushItem({ kind: 'progress', ts: pts, status, title: `${progress}%`, full: '' });
+            }
+          } else if (kind === 'command') {
             counts.commands += 1;
             if (status === 'failed') counts.failedCommands += 1;
-            const cmd = String(input.command || input.cmd || tname);
-            const out = String(state.output ?? state.error ?? '');
+            const cmd = String(input.command || input.cmd || state.title || tname);
             pushItem({
               kind: 'command', ts: pts, status, durationMs: dur, cwd,
               title: clip(cmd.replace(/\s+/g, ' ').trim(), 200),
-              full: `$ ${cmd}\n\n${out}`.trimEnd(),
+              full: `$ ${cmd}\n\n${outText}`.trimEnd(),
               step: true
             });
           } else if (kind === 'file') {
@@ -184,17 +218,17 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
             pushItem({
               kind: 'file', ts: pts, status, durationMs: dur, files,
               title: clip(label, 200),
-              full: JSON.stringify({ tool: tname, input, output: state.output, error: state.error }, null, 2),
+              full: JSON.stringify({ tool: tname, input, output: outText, error: state.error }, null, 2),
               step: true
             });
           } else {
             if (kind === 'mcp') counts.mcp += 1;
             if (kind === 'web') counts.web += 1;
-            const summaryText = input.query || input.url || input.path || input.filePath || tname;
+            const summaryText = input.query || input.url || input.path || input.filePath || state.title || tname;
             pushItem({
               kind, ts: pts, status, durationMs: dur,
               title: clip(`${tname}: ${summaryText}`, 180),
-              full: JSON.stringify({ tool: tname, input, output: state.output, error: state.error }, null, 2)
+              full: outText || JSON.stringify({ tool: tname, input, error: state.error }, null, 2)
             });
           }
         }
@@ -272,14 +306,14 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
     startedAt,
     lastEventAt,
     elapsedMs,
-    progress: null,
+    progress: progress ?? (status === 'completed' ? 100 : null),
     turns: turns.length,
     currentTurnStartedAt: turns.at(-1)?.startedAt || startedAt,
     counts,
     tokens: { input: tokensInput, cached: tokensCached, output: tokensOutput, total: tokensTotal, reported: tokensTotal > 0 },
     cost: Number(sessionRow.cost || 0),
-    context: null,
-    compactions: 0,
+    context,
+    compactions,
     steps: items.filter((it) => it.step).length,
     lastActivity: lastActivity || title,
     lastActivitySeq,

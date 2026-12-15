@@ -461,9 +461,11 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
             <div className="metrics-grid">
               <section className="metrics-group execution-metrics" aria-labelledby="execution-metrics-heading">
                 <h3 id="execution-metrics-heading"><Activity size={15}/>{t('executionMetrics')}</h3>
-                <button type="button" className="metric-lead progress-metric" onClick={() => openLog('progress')}>
+                <button type="button" className="metric-lead progress-metric" onClick={() => openLog(progress == null ? 'step' : 'progress')}>
                   <span className="metric-measure"><span>{t('lastProgress')}</span><ChevronRight size={14}/></span>
-                  <strong className={progress == null ? 'no-value' : ''}>{progress == null ? t('noReport') : `${progress}%`}</strong>
+                  <strong className={progress == null && s.status !== 'running' ? 'no-value' : ''}>
+                    {progress != null ? `${progress}%` : s.status === 'running' ? `${t('st_running')} · ${s.steps ?? 0} ${t('executionSteps')}` : t('noReport')}
+                  </strong>
                   {progress != null && <span className="robot-track" aria-hidden="true">
                     <span className="track"><span style={{ width: `${progress}%` }}/></span>
                     <span className="progress-robot" style={{ left: `${progress}%` }}><Bot size={16}/></span>
@@ -484,7 +486,7 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
                         style={ctxFill === null ? undefined : { backgroundImage: `conic-gradient(var(--accent) ${ctxFill}%, var(--ring-track) 0)` }}/>
                       <div className="context-value">
                         <span>{t('contextUsed')}</span>
-                        {ctxFill === null ? <strong className="context-reading">{context ? '—' : t('noRecord')}</strong> :
+                        {ctxFill === null ? <strong className="context-reading">{context ? compactTokens.format(context.used) : t('noRecord')}</strong> :
                           <strong className="context-reading" role="meter" aria-label={t('contextUsed')}
                             aria-valuemin={0} aria-valuemax={100} aria-valuenow={ctxFill} aria-valuetext={`${ctxPct}%`}>{ctxPct}%</strong>}
                       </div>

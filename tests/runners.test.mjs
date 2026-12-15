@@ -36,11 +36,11 @@ test('parseOpenCodeSession 归一化消息、工具调用与费用', () => {
   };
   const messages = [
     { id: 'msg_1', type: 'user', seq: 1, time_created: now - 9000, time_updated: now - 9000, data: '{}' },
-    { id: 'msg_2', type: 'assistant', seq: 2, time_created: now - 8000, time_updated: now - 1000, data: JSON.stringify({ time: { created: now - 8000, completed: now - 1000 }, model: { providerID: 'deepseek', id: 'deepseek-flash' } }) }
+    { id: 'msg_2', type: 'assistant', seq: 2, time_created: now - 8000, time_updated: now - 1000, data: JSON.stringify({ time: { created: now - 8000, completed: now - 1000 }, model: { providerID: 'deepseek', id: 'deepseek-flash' }, tokens: { input: 1400, output: 400, cache: { read: 8000, write: 0 } } }) }
   ];
   const parts = [
     { message_id: 'msg_1', ordinal: 0, type: 'text', time_created: now - 9000, data: JSON.stringify({ type: 'text', text: '修复登录校验' }) },
-    { message_id: 'msg_2', ordinal: 0, type: 'tool', time_created: now - 7000, data: JSON.stringify({ name: 'shell', state: { status: 'completed', input: { command: 'npm test' }, output: 'ok' } }) },
+    { message_id: 'msg_2', ordinal: 0, type: 'tool', time_created: now - 7000, data: JSON.stringify({ name: 'shell', state: { status: 'completed', input: { command: 'npm test' }, content: [{ type: 'text', text: 'PASS' }] } }) },
     { message_id: 'msg_2', ordinal: 1, type: 'tool', time_created: now - 5000, data: JSON.stringify({ name: 'edit', state: { status: 'completed', input: { filePath: 'src/auth.ts' } } }) },
     { message_id: 'msg_2', ordinal: 2, type: 'text', time_created: now - 1000, data: JSON.stringify({ type: 'text', text: '已修复并验证通过。' }) }
   ];
@@ -55,6 +55,10 @@ test('parseOpenCodeSession 归一化消息、工具调用与费用', () => {
   assert.equal(parsed.files.length, 1);
   assert.equal(parsed.files[0].path, 'src/auth.ts');
   assert.equal(parsed.summary.finalMessage, '已修复并验证通过。');
+  assert.equal(parsed.summary.context?.used, 9400);
+  assert.equal(parsed.summary.progress, 100);
+  const cmdItem = parsed.items.find((it) => it.kind === 'command');
+  assert.ok(parsed.fullBySeq.get(cmdItem.seq).includes('PASS'));
 });
 
 test('parsePiJsonl 解析模型、thinking、命令与改文件记录', () => {
@@ -95,6 +99,8 @@ test('parsePiJsonl 解析模型、thinking、命令与改文件记录', () => {
   assert.equal(parsed.summary.tokens.total, 950);
   assert.equal(parsed.summary.elapsedMs, 2000);
   assert.equal(parsed.summary.finalMessage, '全部测试已通过。');
+  assert.equal(parsed.summary.context?.used, 300);
+  assert.equal(parsed.summary.progress, 100);
 });
 
 test('动态模型列表解析（Codex / OpenCode / Pi）绝不写死模型', () => {
