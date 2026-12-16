@@ -9,9 +9,9 @@ import type { FileTarget } from './FilePreview';
 import { TaskReader, type ReaderContent } from './TaskReader';
 import logo from '../../plugin/assets/logo.svg?inline';
 import {
-  AlertTriangle, Activity, Bot, Clock3, Database, Folder, X, Gauge, ListChecks, ListTree, SlidersHorizontal, Route, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleDot, Copy, ExternalLink,
+  AlertTriangle, Activity, Bot, Clock3, Folder, X, Gauge, ListChecks, ListTree, SlidersHorizontal, Route, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleDot, Copy, ExternalLink,
   FileCode, Globe, Hash, Image as ImageIcon, Languages, Layers, MessageSquare, PauseCircle, Play, RefreshCw, Search, Settings as Gear,
-  Terminal, User, Users, Wrench, XCircle, Zap
+  Target, Terminal, User, Users, Wrench, XCircle, Zap
 } from 'lucide-react';
 import { makeT, pickLang, type Lang, type MsgKey, type T } from './i18n';
 import type { GlobalProgressSync, GlobalProgressSyncTargetStatus, PermissionMode, RunnerFilter, RunnerId, RunnerInfo, SessionDetail, SessionSummary, Settings, Status, TimelineItem } from './types';
@@ -488,59 +488,80 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
         <div className="tab-body overview-body">
           {s.status === 'stale' && <p className="scope-note warning">{t('pausedHint')}</p>}
           <div className="task-metrics">
-            <div className="metrics-grid">
-              <section className="metrics-group execution-metrics" aria-labelledby="execution-metrics-heading">
-                <h3 id="execution-metrics-heading"><Activity size={15}/>{t('executionMetrics')}</h3>
-                <button type="button" className="metric-lead progress-metric" onClick={() => openLog(progress == null ? 'step' : 'progress')}>
-                  <span className="metric-measure"><span>{t('lastProgress')}</span><ChevronRight size={14}/></span>
+            <section className="exec-hero" aria-labelledby="execution-metrics-heading">
+              <div className="exec-hero-top">
+                <div className="exec-hero-title">
+                  <h3 id="execution-metrics-heading"><Activity size={14}/>{t('executionMetrics')}</h3>
+                </div>
+                <button type="button" className="exec-progress-btn" onClick={() => openLog(progress == null ? 'step' : 'progress')}>
+                  <span className="exec-progress-label">{t('lastProgress')}</span>
                   <strong className={progress == null && s.status !== 'running' ? 'no-value' : ''}>
                     {progress != null ? `${progress}%` : s.status === 'running' ? `${t('st_running')} · ${s.steps ?? 0} ${t('executionSteps')}` : t('noReport')}
                   </strong>
-                  {progress != null && <span className="robot-track" aria-hidden="true">
-                    <span className="track"><span style={{ width: `${progress}%` }}/></span>
-                    <span className="progress-robot" style={{ left: `${progress}%` }}><Bot size={16}/></span>
-                  </span>}
+                  <ChevronRight size={14}/>
                 </button>
-                <div className="metric-shortcuts">
-                  <button type="button" className="metric" onClick={() => openLog('command')}><span><Terminal size={13}/>{t('cmds')}</span><strong>{s.counts.commands}<ChevronRight size={13}/></strong></button>
-                  <button type="button" className="metric" onClick={() => setTab('files')}><span><FileCode size={13}/>{t('activityFiles')}</span><strong className={s.counts.filesTouched ? '' : 'no-value'}>{s.counts.filesTouched || t('noRecord')}<ChevronRight size={13}/></strong></button>
-                  <button type="button" className={`metric${s.counts.failedCommands ? ' error-metric' : ''}`} title={t('exitScope')} onClick={() => openLog('failed')}><span><AlertTriangle size={13}/>{t('cmdOutcome')}</span><strong>{s.counts.failedCommands}<ChevronRight size={13}/></strong></button>
+              </div>
+              {progress != null && (
+                <div className="exec-bar-wrap" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
+                  <div className="exec-bar">
+                    <span className="exec-bar-fill" style={{ width: `${Math.max(2, progress)}%` }}/>
+                  </div>
+                  <span className="exec-bar-bot" style={{ left: `${progress}%` }} aria-hidden="true">
+                    <Bot size={14}/>
+                  </span>
                 </div>
-              </section>
-              <section className="metrics-group session-metrics" aria-labelledby="session-metrics-heading">
-                <h3 id="session-metrics-heading"><Gauge size={15}/>{t('sessionMetrics')}</h3>
-                <div className="session-usage">
-                  <div className="context-metric" title={ctxSample || undefined}>
-                    <div className="context-summary">
-                      <span className="context-ring" aria-hidden="true"
-                        style={ctxFill === null ? undefined : { backgroundImage: `conic-gradient(var(--accent) ${ctxFill}%, var(--ring-track) 0)` }}/>
-                      <div className="context-value">
-                        <span>{t('contextUsed')}</span>
-                        {ctxFill === null ? <strong className="context-reading">{context ? compactTokens.format(context.used) : t('noRecord')}</strong> :
-                          <strong className="context-reading" role="meter" aria-label={t('contextUsed')}
-                            aria-valuemin={0} aria-valuemax={100} aria-valuenow={ctxFill} aria-valuetext={`${ctxPct}%`}>{ctxPct}%</strong>}
-                      </div>
+              )}
+              <div className="exec-kpis">
+                <button type="button" className="kpi-chip" onClick={() => openLog('command')}>
+                  <span className="kpi-label"><Terminal size={13}/>{t('cmds')}</span>
+                  <strong className="kpi-val">{s.counts.commands}<ChevronRight size={12}/></strong>
+                </button>
+                <button type="button" className="kpi-chip" onClick={() => setTab('files')}>
+                  <span className="kpi-label"><FileCode size={13}/>{t('activityFiles')}</span>
+                  <strong className={`kpi-val${s.counts.filesTouched ? '' : ' no-value'}`}>{s.counts.filesTouched || t('noRecord')}<ChevronRight size={12}/></strong>
+                </button>
+                <button type="button" className={`kpi-chip${s.counts.failedCommands ? ' is-warn' : ''}`} title={t('exitScope')} onClick={() => openLog('failed')}>
+                  <span className="kpi-label"><AlertTriangle size={13}/>{t('cmdOutcome')}</span>
+                  <strong className="kpi-val">{s.counts.failedCommands}<ChevronRight size={12}/></strong>
+                </button>
+                <button type="button" className="kpi-chip" title={t('stepsScope')} onClick={() => openLog('step')}>
+                  <span className="kpi-label"><ListChecks size={13}/>{t('executionSteps')}</span>
+                  <strong className={`kpi-val${s.steps == null ? ' no-value' : ''}`}>
+                    {s.turns ? `${turns} · ${s.steps ?? 0}` : (s.steps == null ? t('noRecord') : numberFormat.format(s.steps))}
+                    <ChevronRight size={12}/>
+                  </strong>
+                </button>
+              </div>
+            </section>
+            <section className="usage-strip" aria-labelledby="session-metrics-heading">
+              <div className="usage-strip-head">
+                <h3 id="session-metrics-heading"><Gauge size={13}/>{t('sessionMetrics')}</h3>
+                {s.context === undefined && <small className="usage-reload">{t('usageReload')}</small>}
+              </div>
+              <div className="usage-strip-body">
+                <div className="context-pill" title={ctxSample || undefined}>
+                  <span className="context-ring-sm" aria-hidden="true"
+                    style={ctxFill === null ? undefined : { backgroundImage: `conic-gradient(var(--accent) ${ctxFill}%, var(--ring-track) 0)` }}/>
+                  <div className="context-pill-meta">
+                    <span className="context-pill-label">{t('contextUsed')}</span>
+                    <div className="context-pill-nums">
+                      {ctxFill === null ? <strong className="context-pill-pct">{context ? compactTokens.format(context.used) : '—'}</strong> :
+                        <strong className="context-pill-pct" role="meter" aria-label={t('contextUsed')}
+                          aria-valuemin={0} aria-valuemax={100} aria-valuenow={ctxFill} aria-valuetext={`${ctxPct}%`}>{ctxPct}%</strong>}
+                      {context && <span className="context-pill-detail">{ctxTokens}{ctxLimit ? ` / ${ctxLimit}` : ''}</span>}
                     </div>
-                    {context && <div className="context-tokens">
-                      <strong>{ctxTokens}{ctxLimit && <> / {ctxLimit}</>}</strong>
-                      <small>{ctxLimit ? t('tokens') : t('unknownContextLimit')}</small>
-                    </div>}
-                    {s.context === undefined && <small className="usage-reload">{t('usageReload')}</small>}
-                  </div>
-                  <div className="usage-stats">
-                    <UsageStat icon={Database} label={t('cacheHitRate')} value={cacheHitValue}
-                      description={cacheHitRate === null ? undefined : cacheDetail}/>
-                    <UsageStat icon={Zap} label={t('tokenSpeed')} value={speedValue}/>
-                    <UsageStat icon={MessageSquare} label={t('conversationTurns')} value={s.turns ? turns : null} onClick={s.turns ? () => openLog('all') : undefined}/>
-                    <UsageStat icon={ListChecks} label={t('executionSteps')} description={t('stepsScope')}
-                      value={s.steps == null ? null : numberFormat.format(s.steps)} onClick={s.steps ? () => openLog('step') : undefined}/>
-                    <UsageStat icon={Layers} label={t('compactions')} value={compactions} onClick={compactionCount ? () => openLog('compaction') : undefined}/>
-                    <UsageStat icon={Hash} label={t('totalTokens')} description={tokenBreakdownText}
-                      value={totalTokens === null ? null : compactTokens.format(tokens.total)}/>
                   </div>
                 </div>
-              </section>
-            </div>
+                <div className="usage-mini-grid">
+                  <UsageStat icon={Target} label={t('cacheHitRate')} value={cacheHitValue}
+                    description={cacheHitRate === null ? undefined : cacheDetail}/>
+                  <UsageStat icon={Zap} label={t('tokenSpeed')} value={speedValue}/>
+                  <UsageStat icon={Layers} label={t('compactions')} value={compactions} onClick={compactionCount ? () => openLog('compaction') : undefined}/>
+                  <UsageStat icon={Hash} label={t('totalTokens')} description={tokenBreakdownText}
+                    value={totalTokens === null ? null : compactTokens.format(tokens.total)}/>
+                </div>
+              </div>
+            </section>
           </div>
           <div className="result-panel"><div className="section-head"><h3><MessageSquare size={16}/>{s.finalMessage || (s.status === 'completed' && !s.lastAgentMessage) ? t('result') : t('lastReply')}</h3>
             {resultText && <button className="btn small" onClick={() => void copy(resultText)}><Copy size={13}/>{t('copy')}</button>}
