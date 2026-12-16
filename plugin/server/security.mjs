@@ -191,6 +191,36 @@ export function readProcessComm(pid) {
   }
 }
 
+let liveCliCache = { at: 0, lines: [] };
+
+function listProcessCommands(ttlMs = 2000) {
+  const now = Date.now();
+  if (now - liveCliCache.at < ttlMs) return liveCliCache.lines;
+  try {
+    const raw = execFileSync('ps', ['-eo', 'command='], { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] });
+    liveCliCache = { at: now, lines: raw.split('\n') };
+  } catch {
+    liveCliCache = { at: now, lines: [] };
+  }
+  return liveCliCache.lines;
+}
+
+/** 轻量检测本机是否仍有对应 CLI 的外部执行进程存活（2s 缓存，用于修正强杀后未闭合日志的假 running 状态） */
+export function hasLiveCliProcess(runner) {
+  const lines = listProcessCommands();
+  if (!lines.length) return true; // 无法读取进程表时保守放行，避免误判
+  if (runner === 'codex') {
+    return lines.some((l) => /(?:^|\s|\/)codex\s+exec\b/.test(l));
+  }
+  if (runner === 'opencode') {
+    return lines.some((l) => /(?:^|\s|\/)opencode\s+(?:run|serve)\b/.test(l));
+  }
+  if (runner === 'pi') {
+    return lines.some((l) => /(?:^|\s|\/)pi\s+(?:--mode\b|-p\b|--print\b|--session\b|--session-id\b)/.test(l));
+  }
+  return true;
+}
+
 export function killProcessGroup(pid, { expectedComm = '', graceMs = 2000 } = {}) {
   const n = Number(pid);
   if (!Number.isSafeInteger(n) || n <= 1) return false;

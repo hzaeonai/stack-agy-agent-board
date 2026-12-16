@@ -288,3 +288,53 @@ test('previewSessionFile 支持图片 DataURL 预览与目录列表浏览及子�
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('外部 CLI 强杀后超过 20s 无更新且无存活进程时，立即修正假 running 为 aborted', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-stale-proc-'));
+  const sid = '01a27de5-1eb0-7902-ae3c-93bbf3b93bd4';
+  const staleIso = new Date(Date.now() - 120_000).toISOString();
+  const stub = {
+    capabilities: { steer: true, queue: true, stop: true, turnStrict: true },
+    exists: () => true,
+    isActive: () => false,
+    list: () => [{
+      id: sid, runner: 'codex', status: 'running', title: '外部强杀任务', cwd: dir,
+      startedAt: staleIso, lastEventAt: staleIso, elapsedMs: 60_000, turns: 1,
+      counts: { commands: 0, failedCommands: 0, fileChanges: 0, mcp: 0, web: 0, messages: 0, subagents: 0, filesTouched: 0 },
+      tokens: { input: 0, cached: 0, output: 0, total: 0, reported: false }
+    }],
+    detail: () => ({
+      summary: {
+        id: sid, runner: 'codex', status: 'running', title: '外部强杀任务', cwd: dir,
+        startedAt: staleIso, lastEventAt: staleIso, elapsedMs: 60_000, turns: 1,
+        counts: { commands: 0, failedCommands: 0, fileChanges: 0, mcp: 0, web: 0, messages: 0, subagents: 0, filesTouched: 0 },
+        tokens: { input: 0, cached: 0, output: 0, total: 0, reported: false }
+      },
+      turns: [{ id: 't1', number: 1, status: 'running' }],
+      files: [], items: [], promptSeq: 0, omittedBefore: 0, lastSeq: 0
+    }),
+    item: () => null,
+    previewFile: () => null,
+    validateId: () => true,
+    close: () => {}
+  };
+  const ctx = createRuntime({
+    dataDir: dir,
+    defaultCwd: dir,
+    env: { STACK_AGY_ALLOWED_ROOTS: dir },
+    runners: { codex: stub, opencode: stub, pi: stub },
+    dispatches: () => ({ codex: new Map([[sid, '外部强杀任务']]), opencode: new Map(), pi: new Map() })
+  });
+  ctx.checkLiveProcess = () => false;
+  try {
+    const listRes = await handleToolCall('app_list_sessions', { runner: 'codex' }, ctx);
+    assert.equal(listRes.structuredContent.sessions[0].status, 'aborted');
+    assert.ok(listRes.structuredContent.sessions[0].stopReason.includes('进程已退出'));
+
+    const detailRes = await handleToolCall('app_get_session', { runner: 'codex', id: sid }, ctx);
+    assert.equal(detailRes.structuredContent.summary.status, 'aborted');
+  } finally {
+    ctx.controls.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

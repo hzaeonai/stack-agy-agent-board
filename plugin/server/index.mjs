@@ -10,7 +10,7 @@ import { createDispatchIndex } from './dispatches.mjs';
 import { createStore, resolveDataDir } from './store.mjs';
 import { syncGlobalProgress as defaultSyncGlobalProgress } from './progress-sync.mjs';
 import { redactText } from './redact.mjs';
-import { resolveSecurityConfig } from './security.mjs';
+import { hasLiveCliProcess, resolveSecurityConfig } from './security.mjs';
 import { createTaskStore } from './task-store.mjs';
 import { detectRunners, isValidRunner, listRunnerModels, parseTaskKey, RUNNER_IDS, RUNNER_META } from './runners/registry.mjs';
 import { createCodexRunner } from './runners/codex.mjs';
@@ -335,12 +335,11 @@ function makePlaceholderSummary(row, active, stored = null) {
   };
 }
 
-/** WP-1 (FIX-25): 用 TaskStore 权威事件状态覆盖回填摘要（事件优先于回填） */
-function overlayTaskStoreSummary(summary, taskStore) {
-  if (!summary || !taskStore) return summary;
-  const stored = taskStore.getSession(summary.runner, summary.id);
-  const usage = taskStore.getUsage(summary.runner, summary.id);
-  if (!stored && !usage) return summary;
+/** WP-1 (FIX-25): 用 TaskStore 权威事件状态覆盖回填摘要（事件优先于回填），并修正强杀后无存活进程的假 running 状态 */
+function overlayTaskStoreSummary(summary, taskStore, { drv = null, checkLiveProcess = hasLiveCliProcess, now = Date.now() } = {}) {
+  if (!summary) return summary;
+  const stored = taskStore?.getSession(summary.runner, summary.id) || null;
+  const usage = taskStore?.getUsage(summary.runner, summary.id) || null;
   const out = { ...summary };
   if (stored) {
     if (stored.source === 'event') {
@@ -353,6 +352,14 @@ function overlayTaskStoreSummary(summary, taskStore) {
     if (stored.model && !out.model) out.model = stored.model;
     if (stored.effort && !out.effort) out.effort = stored.effort;
     if (stored.last_activity && !out.lastActivity) out.lastActivity = stored.last_activity;
+  }
+  // 外部 CLI 进程被强杀（如重启宿主）时日志未写结束事件：若无事件真源、无托管活跃态、20s 无写入且本机无对应 CLI 进程，则立刻修正为已中断
+  if (out.status === 'running' && stored?.source !== 'event' && !drv?.isActive?.(out.id)) {
+    const lastMs = Date.parse(out.lastEventAt) || 0;
+    if (lastMs > 0 && now - lastMs > 20_000 && typeof checkLiveProcess === 'function' && !checkLiveProcess(out.runner)) {
+      out.status = 'aborted';
+      if (!out.stopReason) out.stopReason = '进程已退出（未写入结束事件）';
+    }
   }
   if (usage && usage.source === 'event') {
     if (usage.total_tokens > 0) {
@@ -512,7 +519,7 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
       for (const s of list) {
         const key = `${r}:${s.id}`;
         seen.add(key);
-        const enriched = overlayTaskStoreSummary({ ...s, runner: r, panelTask: panel[r].has(s.id) }, taskStore);
+        const enriched = overlayTaskStoreSummary({ ...s, runner: r, panelTask: panel[r].has(s.id) }, taskStore, { drv, checkLiveProcess: ctx.checkLiveProcess });
         rows.push(enriched);
       }
       const q = String(query || '').trim().toLowerCase();
@@ -643,7 +650,7 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
         return { isError: true, content: [{ type: 'text', text: `未找到会话：${runner}:${id}` }] };
       }
       const { merged, panel } = mergedDispatches();
-      detail.summary = overlayTaskStoreSummary(detail.summary, taskStore);
+      detail.summary = overlayTaskStoreSummary(detail.summary, taskStore, { drv, checkLiveProcess: ctx.checkLiveProcess });
       detail.summary.panelTask = panel[runner].has(id);
       if (merged[runner].get(id)) detail.summary.title = merged[runner].get(id);
       return { content: [{ type: 'text', text: describeTask(detail) }] };
@@ -689,7 +696,7 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
       }
     }
     if (!detail) return { isError: true, content: [{ type: 'text', text: `未找到会话：${runner}:${id}` }] };
-    detail.summary = overlayTaskStoreSummary({ ...detail.summary, runner }, taskStore);
+    detail.summary = overlayTaskStoreSummary({ ...detail.summary, runner }, taskStore, { drv, checkLiveProcess: ctx.checkLiveProcess });
     detail.summary.panelTask = panel[runner].has(id);
     if (merged[runner].get(id)) detail.summary.title = merged[runner].get(id);
     return {
