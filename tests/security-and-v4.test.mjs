@@ -220,3 +220,35 @@ test('FIX-13 & FIX-23: 会话 ID 歧义报错，且工具列表不包含废弃 _
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('app_preview_file 直接展平返回 text/truncated/path，与 FilePreview 前端契约一致', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-app-preview-'));
+  const sid = '22222222-3333-4444-5555-666666666666';
+  const stub = {
+    capabilities: { steer: false, queue: true, stop: true, turnStrict: false },
+    exists: () => true,
+    list: () => [],
+    detail: () => null,
+    item: () => null,
+    previewFile: (_id, p) => ({ path: p, text: 'hello preview', truncated: false }),
+    validateId: () => true,
+    close: () => {}
+  };
+  const ctx = createRuntime({
+    dataDir: dir,
+    defaultCwd: dir,
+    env: { STACK_AGY_ALLOWED_ROOTS: dir },
+    runners: { codex: stub, opencode: stub, pi: stub },
+    dispatches: () => ({ codex: new Map([[sid, '测试任务']]), opencode: new Map(), pi: new Map() })
+  });
+  try {
+    const res = await handleToolCall('app_preview_file', { runner: 'codex', id: sid, path: '/tmp/a.txt' }, ctx);
+    assert.ok(!res.isError);
+    assert.equal(res.structuredContent.text, 'hello preview');
+    assert.equal(res.structuredContent.truncated, false);
+    assert.equal(res.structuredContent.path, '/tmp/a.txt');
+  } finally {
+    ctx.controls.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

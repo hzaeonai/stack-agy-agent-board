@@ -724,7 +724,8 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     const { merged } = mergedDispatches();
     const file = merged[runner]?.has(id) ? runners[runner]?.previewFile(id, args?.path, { replyLink: Boolean(args?.replyLink) }) : null;
     if (!file) return { isError: true, content: [{ type: 'text', text: '无法读取该文件' }] };
-    return { content: [{ type: 'text', text: file.path || String(args?.path || '') }], structuredContent: { file } };
+    const resolvedPath = file.path || String(args?.path || '');
+    return { content: [{ type: 'text', text: resolvedPath }], structuredContent: { path: resolvedPath, ...file } };
   }
 
   if (name === 'app_send_command') {

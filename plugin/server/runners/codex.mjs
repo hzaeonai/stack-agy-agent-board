@@ -177,8 +177,8 @@ export function createCodexRunner({
     item(id, seq) {
       return repo.item(String(id || '').toLowerCase(), seq);
     },
-    previewFile(id, targetPath, opts) {
-      return repo.previewFile(String(id || '').toLowerCase(), targetPath, opts);
+    previewFile(id, targetPath, opts = {}) {
+      return repo.filePreview(String(id || '').toLowerCase(), targetPath, Boolean(opts?.replyLink));
     },
     deliveryEvidence(id) {
       return repo.deliveryEvidence(String(id || '').toLowerCase());
