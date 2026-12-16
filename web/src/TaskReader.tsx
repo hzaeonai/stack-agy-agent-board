@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import * as Dialog from '@radix-ui/react-dialog';
-import { Copy, MessageSquare, X } from 'lucide-react';
+import { ArrowLeft, Copy, MessageSquare, X } from 'lucide-react';
 import { FilePreview, type FileTarget } from './FilePreview';
 import { MarkdownText } from './ResultText';
 import type { T } from './i18n';
@@ -45,6 +45,7 @@ export function TaskReader({ app, id, content, t, copy, onClose, restoreFocus }:
         }}>
         {content.kind === 'reply' && <>
           {!replyFile && <div className="reader-header">
+            <button type="button" className="btn icon" onClick={onClose} title="返回任务" aria-label="返回任务"><ArrowLeft size={17}/></button>
             <div className="reader-heading">
               <Dialog.Title><MessageSquare size={16}/>{t('tab_final')}</Dialog.Title>
               <p title={content.title}>{content.title}</p>
@@ -57,7 +58,9 @@ export function TaskReader({ app, id, content, t, copy, onClose, restoreFocus }:
             <MarkdownText text={content.text} openFile={openReplyFile}/>
           </div>
         </>}
-        {file && <FilePreview app={app} id={id} target={file} t={t} copy={copy} onBack={replyFile ? () => setReplyFile(null) : undefined}/>}
+        {file && <FilePreview app={app} id={id} target={file} t={t} copy={copy}
+          onBack={replyFile ? () => setReplyFile(null) : onClose}
+          backLabel={replyFile ? t('backToReply') : '返回任务'}/>}
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>;

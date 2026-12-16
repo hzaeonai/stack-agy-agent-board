@@ -740,7 +740,7 @@ export function createSessionRepo({ codexHome = resolveCodexHome(), detailCacheS
           if (candidate) preview = previewWorkspaceFile(candidate.cwd, file);
         }
       }
-      return preview.error ? preview : { ...preview, text: displayText(preview.text) };
+      return (preview.error || typeof preview.text !== 'string') ? preview : { ...preview, text: displayText(preview.text) };
     }
   };
 }

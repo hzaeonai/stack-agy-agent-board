@@ -688,9 +688,56 @@ input[type=checkbox] { accent-color: var(--accent); }
 .reader-heading p { margin-top: 2px; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .reader-header .btn.icon:last-child { margin-right: -6px; }
 .dialog-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 20px var(--reader-pad) 24px; outline: none; }
-.file-preview-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px var(--reader-pad) 0; }
+.file-preview-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 10px var(--reader-pad) 0; }
 .line-link { font-size: 12px; color: var(--accent); }
 .file-preview { margin: 0; font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.preview-path-line { cursor: pointer; }
+.preview-path-line:hover { color: var(--accent); }
+.image-meta-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.meta-pill {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums;
+  color: var(--muted); background: var(--surface); border: 1px solid var(--line);
+}
+.image-stage {
+  display: grid; place-items: center; min-height: 240px; padding: 16px;
+  border-radius: 12px; border: 1px solid var(--line);
+  background-color: var(--surface);
+  background-image:
+    linear-gradient(45deg, color-mix(in srgb, var(--muted) 9%, transparent) 25%, transparent 25%),
+    linear-gradient(-45deg, color-mix(in srgb, var(--muted) 9%, transparent) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, color-mix(in srgb, var(--muted) 9%, transparent) 75%),
+    linear-gradient(-45deg, transparent 75%, color-mix(in srgb, var(--muted) 9%, transparent) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  overflow: auto;
+}
+.image-stage .preview-img {
+  display: block; max-width: 100%; max-height: 66vh; object-fit: contain;
+  border-radius: 6px; box-shadow: var(--shadow-card); cursor: zoom-in;
+}
+.image-stage.is-actual { place-items: start; }
+.image-stage.is-actual .preview-img { max-width: none; max-height: none; cursor: zoom-out; }
+.dir-summary { font-size: 12px; color: var(--muted); font-weight: 500; }
+.dir-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.dir-row {
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px;
+  border-radius: 9px; border: 1px solid transparent; background: transparent;
+  text-align: left; font-size: 13px; color: var(--ink);
+  transition: background .14s ease, border-color .14s ease;
+}
+.dir-row:hover { background: var(--surface); border-color: var(--line); }
+.dir-icon { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 7px; background: var(--surface); color: var(--muted); flex: none; }
+.dir-icon.is-dir { color: #d97706; background: color-mix(in srgb, #f59e0b 14%, var(--surface)); }
+.dir-icon.is-img { color: var(--accent); background: var(--accent-soft); }
+.dir-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+.dir-meta { display: inline-flex; align-items: center; gap: 4px; flex: none; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.preview-empty-card {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+  min-height: 200px; padding: 24px; text-align: center; color: var(--muted);
+  border-radius: 12px; border: 1px dashed var(--line); background: var(--surface);
+}
+.preview-empty-card p { margin: 0; font-size: 13px; }
 .file-target-line { background: var(--accent-soft); border-radius: 2px; }
 .result-reader .markdown { font-size: 14px; line-height: 1.85; }
 .result-reader .markdown > * { margin-block: 0; }

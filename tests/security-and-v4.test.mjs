@@ -252,3 +252,39 @@ test('app_preview_file 直接展平返回 text/truncated/path，与 FilePreview 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('previewSessionFile 支持图片 DataURL 预览与目录列表浏览及子图片钻取', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-img-dir-'));
+  try {
+    const sub = path.join(dir, 'screenshots');
+    fs.mkdirSync(sub, { recursive: true });
+    // 1x1 透明 PNG
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+      'base64'
+    );
+    const imgFile = path.join(sub, 'comparison.png');
+    fs.writeFileSync(imgFile, pngBytes);
+    fs.writeFileSync(path.join(sub, 'note.txt'), 'hello', 'utf8');
+
+    const state = toPreviewState({
+      cwd: dir,
+      finalMessage: `截图目录见 [screenshots](${sub})`
+    });
+
+    // 1. 预览目录返回 directory 列表
+    const dirRes = previewSessionFile(state, sub, true);
+    assert.equal(dirRes.kind, 'directory');
+    assert.equal(dirRes.totalCount, 2);
+    assert.equal(dirRes.entries[0].name, 'comparison.png');
+    assert.equal(dirRes.entries[0].isImage, true);
+
+    // 2. 从被引用目录钻取内部图片，返回 image dataUrl
+    const imgRes = previewSessionFile(state, imgFile, true);
+    assert.equal(imgRes.kind, 'image');
+    assert.equal(imgRes.mimeType, 'image/png');
+    assert.ok(imgRes.dataUrl.startsWith('data:image/png;base64,'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
