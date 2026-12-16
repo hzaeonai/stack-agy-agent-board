@@ -117,10 +117,14 @@ function matchOpenCodeSession(launch, logFile, sessions, usedIds) {
   return '';
 }
 
-export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini', 'antigravity', 'conversations'), opencodeDbPath = resolveOpenCodeDb()) {
+export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini', 'antigravity', 'conversations'), opencodeDbPath = resolveOpenCodeDb(), { ttlMs = 1000 } = {}) {
   const databases = new Map();
   const brain = path.join(directory, '..', 'brain');
+  let lastResult = null;
+  let lastAt = 0;
   return () => {
+    const now = Date.now();
+    if (lastResult && ttlMs > 0 && now - lastAt < ttlMs) return lastResult;
     const result = { codex: new Map(), opencode: new Map(), pi: new Map() };
     const unresolvedOpenCode = [];
     let entries;
@@ -174,6 +178,8 @@ export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini
         }
       }
     }
+    lastResult = result;
+    lastAt = now;
     return result;
   };
 }

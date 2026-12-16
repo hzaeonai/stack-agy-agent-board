@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { redactText } from './redact.mjs';
 
 const MAX_PREVIEW_BYTES = 64 * 1024;
 const REPLY_LINK = /(?:\]\(|^[ \t]{0,3}\[[^\]\n]+\]:)[ \t]*(?:<([^>\r\n]+)>|((?:\\[()]|\([^\s()]*\)|[^\s()])+))/gm;
@@ -33,6 +34,24 @@ function matchesLink(reply, file) {
 function inside(file, root) {
   const relative = path.relative(root, file);
   return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+}
+
+export function toPreviewState({ cwd = '', files = [], items = [], finalMessage = '', lastAgentMessage = '' } = {}) {
+  const fileMap = new Map();
+  if (files instanceof Map) {
+    for (const [k, v] of files.entries()) fileMap.set(k, v);
+  } else if (Array.isArray(files)) {
+    for (const f of files) {
+      if (f?.path) fileMap.set(f.path, f);
+    }
+  }
+  return {
+    meta: { cwd: String(cwd || '') },
+    files: fileMap,
+    items: Array.isArray(items) ? items : [],
+    finalMessage: String(finalMessage || ''),
+    lastAgentMessage: String(lastAgentMessage || '')
+  };
 }
 
 export function previewSessionFile(state, requestedPath, replyLink) {
@@ -88,7 +107,7 @@ function readPreview(file, root) {
     const content = bytes.subarray(0, Math.min(size, MAX_PREVIEW_BYTES));
     if (content.includes(0)) return { error: 'unsupported' };
     try {
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(content, { stream: truncated });
+      const text = redactText(new TextDecoder('utf-8', { fatal: true }).decode(content, { stream: truncated }));
       return { text, truncated };
     } catch {
       return { error: 'unsupported' };

@@ -2,17 +2,35 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { clip, PREVIEW_CHARS, FULL_CHARS, STALE_MS, taskTitle } from '../codex-sessions.mjs';
-import { previewSessionFile, previewWorkspaceFile } from '../file-preview.mjs';
+import { previewSessionFile, toPreviewState } from '../file-preview.mjs';
 import { scanWorkspaceFiles } from '../workspace-files.mjs';
 import { calcChecklistProgress, computeTokenMetrics, extractTextProgress } from '../progress.mjs';
+import { killProcessGroup } from '../security.mjs';
 import { loadOpenCodeContextLimits, lookupContextWindow, RUNNER_META, redactText, resolveBinary } from './registry.mjs';
+
+let cachedDebugDbPath = null;
 
 export function resolveOpenCodeDb(env = process.env) {
   const override = String(env.STACK_AGY_OPENCODE_DB || '').trim();
   if (override) return override;
+  if (env === process.env && cachedDebugDbPath !== null) {
+    if (cachedDebugDbPath) return cachedDebugDbPath;
+  } else if (env === process.env) {
+    try {
+      const { command, available } = resolveBinary('opencode', 'STACK_AGY_OPENCODE_BIN', env);
+      if (available) {
+        const out = execFileSync(command, ['debug', 'paths', 'db'], { encoding: 'utf8', timeout: 2500, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        if (out && path.isAbsolute(out)) {
+          cachedDebugDbPath = out;
+          return out;
+        }
+      }
+    } catch { /* fallback to XDG path */ }
+    cachedDebugDbPath = '';
+  }
   const xdg = String(env.XDG_DATA_HOME || '').trim();
   const base = xdg || path.join(os.homedir(), '.local', 'share');
   return path.join(base, 'opencode', 'opencode.db');
@@ -62,6 +80,90 @@ function extractFilePaths(input) {
     if (typeof input[key] === 'string' && input[key].trim()) out.push(input[key].trim());
   }
   return out;
+}
+
+/** WP-5 (FIX-10): 轻量列表摘要，不扫描 session_part，避免 200 会话全量解析拖慢主链路 */
+export function buildOpenCodeListSummary(sessionRow, { active = false, now = Date.now(), contextLimits = null } = {}) {
+  const cwd = String(sessionRow.directory || '');
+  const startedAt = isoFromMs(sessionRow.time_created);
+  const lastEventAt = isoFromMs(sessionRow.time_updated || sessionRow.time_created);
+  const busy = Number(sessionRow.time_busy || 0);
+  const idle = Number(sessionRow.time_idle || 0);
+  const updated = Number(sessionRow.time_updated || sessionRow.time_created || 0);
+  const outcome = String(sessionRow.idle_outcome || '').toLowerCase();
+
+  let status = 'completed';
+  if (active) {
+    status = 'running';
+  } else if (busy > idle) {
+    status = (now - updated > STALE_MS) ? 'stale' : 'running';
+  } else if (outcome.includes('error') || outcome.includes('fail')) {
+    status = 'failed';
+  } else if (outcome.includes('abort') || outcome.includes('cancel') || outcome.includes('interrupt')) {
+    status = 'aborted';
+  }
+
+  const tokensUncached = Number(sessionRow.tokens_input || 0);
+  const tokensCached = Number(sessionRow.tokens_cache_read || 0);
+  const tokensCacheWrite = Number(sessionRow.tokens_cache_write || 0);
+  const tokensOutput = Number(sessionRow.tokens_output || 0);
+  const tokensReasoning = Number(sessionRow.tokens_reasoning || 0);
+  const tokensInput = tokensUncached + tokensCached + tokensCacheWrite;
+  const tokensTotal = tokensInput + tokensOutput + tokensReasoning;
+  const elapsedMs = (sessionRow.time_created && sessionRow.time_updated)
+    ? Math.max(0, Number(sessionRow.time_updated) - Number(sessionRow.time_created))
+    : 0;
+  const model = String(sessionRow.model || '');
+  const title = String(sessionRow.title || '').trim() || '(无提示词)';
+  const tokenMetrics = computeTokenMetrics({
+    input: tokensInput,
+    cached: tokensCached,
+    output: tokensOutput,
+    reasoning: tokensReasoning,
+    total: tokensTotal,
+    genTokens: tokensOutput + tokensReasoning,
+    durationMs: 0,
+    fallbackDurationMs: elapsedMs,
+    reported: tokensTotal > 0
+  });
+
+  return {
+    id: sessionRow.id,
+    runner: 'opencode',
+    file: '',
+    cwd,
+    project: projectBase(cwd),
+    source: 'exec',
+    originator: 'opencode',
+    cliVersion: String(sessionRow.version || ''),
+    parentThreadId: String(sessionRow.parent_id || ''),
+    agentNickname: String(sessionRow.agent || ''),
+    agentPath: String(sessionRow.agent || ''),
+    model,
+    effort: '',
+    sandbox: 'workspace',
+    approval: 'policy',
+    title: redactText(title),
+    status,
+    startedAt,
+    lastEventAt,
+    elapsedMs,
+    progress: status === 'completed' ? 100 : null,
+    turns: 0,
+    currentTurnStartedAt: startedAt,
+    counts: { commands: 0, failedCommands: 0, fileChanges: 0, mcp: 0, web: 0, messages: 0, subagents: 0, filesTouched: Number(sessionRow.summary_files || 0) },
+    tokens: tokenMetrics,
+    cost: Number(sessionRow.cost || 0),
+    context: tokensInput > 0 ? { used: tokensInput, window: lookupContextWindow(contextLimits, model), sampledAt: lastEventAt } : null,
+    compactions: 0,
+    steps: 0,
+    lastActivity: redactText(title),
+    lastActivitySeq: 0,
+    finalMessage: '',
+    lastAgentMessage: '',
+    unsupported: false,
+    sizeBytes: 0
+  };
 }
 
 export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = [], { active = false, now = Date.now(), contextLimits = null } = {}) {
@@ -203,7 +305,6 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
           const status = state.status === 'error' ? 'failed' : (state.status || 'completed');
           const dur = (state.time?.end && state.time?.start) ? Math.max(0, state.time.end - state.time.start) : null;
           const outText = extractToolOutput(state);
-          // OpenCode 2.x 通过 execute（Codemode REPL）调用 MCP 工具，真实调用记录在 state.metadata.toolCalls 中
           const nestedCalls = Array.isArray(state.metadata?.toolCalls)
             ? state.metadata.toolCalls
             : (Array.isArray(state.metadata?.metadata?.toolCalls) ? state.metadata.metadata.toolCalls : []);
@@ -368,8 +469,8 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
     agentPath: agent,
     model,
     effort: '',
-    sandbox: 'auto',
-    approval: 'auto',
+    sandbox: 'workspace',
+    approval: 'policy',
     title: redactText(title),
     status,
     startedAt,
@@ -405,13 +506,234 @@ function extractSessionIdFromJsonLine(line) {
   return m ? m[1] : '';
 }
 
-export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissionMode = () => 'auto', command, onProcessExit = () => {} } = {}) {
+/** WP-2 (FIX-20): OpenCode `opencode serve` 轻量 HTTP + SSE 客户端（基于本机 v2.5.1 /openapi.json 实测路由） */
+function createOpenCodeServerClient({ bin, onEvent = () => {}, onApprovalRequest = null }) {
+  let proc = null;
+  let baseUrl = '';
+  let authHeader = '';
+  let readyPromise = null;
+  let sseAbort = null;
+  const activeSessionIds = new Set();
+
+  function headers(extra = {}) {
+    return {
+      ...(authHeader ? { Authorization: authHeader } : {}),
+      'Content-Type': 'application/json',
+      ...extra
+    };
+  }
+
+  async function api(method, endpoint, body) {
+    await ensureStarted();
+    const res = await fetch(`${baseUrl}${endpoint}`, {
+      method,
+      headers: headers(),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {})
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      const err = new Error(`OpenCode API ${method} ${endpoint} 失败 (${res.status}): ${txt.slice(0, 200)}`);
+      err.status = res.status;
+      throw err;
+    }
+    const ct = res.headers.get('content-type') || '';
+    return ct.includes('json') ? res.json() : res.text();
+  }
+
+  function startSse() {
+    if (!baseUrl) return;
+    sseAbort?.abort();
+    sseAbort = new AbortController();
+    fetch(`${baseUrl}/api/event`, { headers: headers({ Accept: 'text/event-stream' }), signal: sseAbort.signal })
+      .then(async (res) => {
+        if (!res.ok || !res.body) return;
+        const decoder = new TextDecoder();
+        let buf = '';
+        for await (const chunk of res.body) {
+          buf += decoder.decode(chunk, { stream: true });
+          const frames = buf.split('\n\n');
+          buf = frames.pop() || '';
+          for (const frame of frames) {
+            const dataLine = frame.split('\n').find((l) => l.startsWith('data:'));
+            if (!dataLine) continue;
+            let payload;
+            try { payload = JSON.parse(dataLine.slice(5).trim()); } catch { continue; }
+            handleSsePayload(payload);
+          }
+        }
+      })
+      .catch(() => {});
+  }
+
+  function handleSsePayload(ev) {
+    const type = String(ev?.type || ev?.event || '');
+    const props = ev?.properties || ev?.data || ev || {};
+    const sessionId = String(props.sessionID || props.sessionId || props.session?.id || '');
+    if (!sessionId) return;
+
+    if (/permission/i.test(type) && props.id) {
+      const verdict = typeof onApprovalRequest === 'function'
+        ? onApprovalRequest({
+            runner: 'opencode',
+            sessionId,
+            action: props.type === 'edit' ? 'file_write' : 'command',
+            command: String(props.command || props.title || ''),
+            filePath: String(props.path || props.filePath || '')
+          })
+        : { decision: 'decline', reason: '默认拒绝' };
+      const response = verdict.decision === 'accept' ? 'once' : 'reject';
+      api('POST', `/api/session/${encodeURIComponent(sessionId)}/permission/${encodeURIComponent(props.id)}/reply`, { response }).catch(() => {});
+      return;
+    }
+
+    if (/idle|completed/i.test(type)) {
+      activeSessionIds.delete(sessionId);
+      onEvent({ runner: 'opencode', sessionId, type: 'turn.completed', payload: { stopReason: type } });
+    } else if (/error|failed/i.test(type)) {
+      activeSessionIds.delete(sessionId);
+      onEvent({ runner: 'opencode', sessionId, type: 'turn.failed', payload: { stopReason: type, error: String(props.error?.message || props.error || '') } });
+    } else if (/abort|interrupt/i.test(type)) {
+      activeSessionIds.delete(sessionId);
+      onEvent({ runner: 'opencode', sessionId, type: 'turn.aborted', payload: { stopReason: type } });
+    } else if (/busy|started/i.test(type)) {
+      activeSessionIds.add(sessionId);
+      onEvent({ runner: 'opencode', sessionId, type: 'turn.started', payload: {} });
+    }
+  }
+
+  function ensureStarted() {
+    if (readyPromise) return readyPromise;
+    readyPromise = new Promise((resolve, reject) => {
+      const child = spawn(bin, ['serve', '--hostname', '127.0.0.1', '--port', '0'], {
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: process.env
+      });
+      proc = child;
+      let logs = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          readyPromise = null;
+          reject(new Error('启动 opencode serve 超时'));
+        }
+      }, 8000);
+
+      const tryParse = () => {
+        if (settled) return;
+        const mUrl = /server listening on\s+(http:\/\/[^\s]+)/i.exec(logs);
+        if (!mUrl) return;
+        const mPwd = /server password\s+(\S+)/i.exec(logs);
+        baseUrl = mUrl[1].replace(/\/+$/, '');
+        authHeader = mPwd ? `Basic ${Buffer.from(`opencode:${mPwd[1]}`).toString('base64')}` : '';
+        settled = true;
+        clearTimeout(timer);
+        startSse();
+        resolve();
+      };
+
+      child.stdout.on('data', (d) => { logs += d.toString('utf8'); tryParse(); });
+      child.stderr.on('data', (d) => { logs += d.toString('utf8'); tryParse(); });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        if (!settled) { settled = true; readyPromise = null; reject(err); }
+      });
+      child.on('close', () => {
+        sseAbort?.abort();
+        if (proc === child) {
+          proc = null;
+          baseUrl = '';
+          readyPromise = null;
+        }
+        if (!settled) { settled = true; clearTimeout(timer); reject(new Error('opencode serve 意外退出')); }
+      });
+    });
+    return readyPromise;
+  }
+
+  return {
+    isActive(id) { return activeSessionIds.has(id); },
+    async startSession({ cwd, text, options = {} }) {
+      const created = await api('POST', '/api/session', {
+        title: taskTitle(text).slice(0, 80),
+        directory: cwd
+      });
+      const id = created?.id || created?.data?.id;
+      if (!id) throw new Error('OpenCode serve 未返回会话 ID');
+      await api('POST', `/api/session/${encodeURIComponent(id)}/prompt`, {
+        parts: [{ type: 'text', text }],
+        ...(options.model ? { model: options.model } : {}),
+        ...(options.agent ? { agent: options.agent } : {})
+      });
+      activeSessionIds.add(id);
+      return { id, turn: String(Date.now()), pid: proc?.pid || null, pgid: proc?.pid || null, procComm: 'opencode', receipt: 'confirmed', title: taskTitle(text) };
+    },
+    async continueSession({ id, text, options = {} }) {
+      await api('POST', `/api/session/${encodeURIComponent(id)}/prompt`, {
+        parts: [{ type: 'text', text }],
+        ...(options.model ? { model: options.model } : {}),
+        ...(options.agent ? { agent: options.agent } : {})
+      });
+      activeSessionIds.add(id);
+      return { id, turn: String(Date.now()), pid: proc?.pid || null, pgid: proc?.pid || null, procComm: 'opencode', receipt: 'confirmed' };
+    },
+    async interrupt(id) {
+      activeSessionIds.delete(id);
+      try {
+        await api('POST', `/api/session/${encodeURIComponent(id)}/interrupt`, {});
+        return true;
+      } catch (e) {
+        if (e?.status === 404) {
+          try {
+            await api('POST', `/session/${encodeURIComponent(id)}/abort`, {});
+            return true;
+          } catch { return false; }
+        }
+        return false;
+      }
+    },
+    async listModels() {
+      const res = await api('GET', '/api/model');
+      const items = Array.isArray(res?.data) ? res.data : (Array.isArray(res) ? res : []);
+      const models = items.map((m) => (m?.providerID && m?.id ? `${m.providerID}/${m.id}` : (m?.id || ''))).filter(Boolean);
+      return { runner: 'opencode', defaultModel: '', models: [...new Set(models)] };
+    },
+    close() {
+      sseAbort?.abort();
+      if (proc?.pid) killProcessGroup(proc.pid, { expectedComm: 'opencode' });
+      proc = null;
+      readyPromise = null;
+      activeSessionIds.clear();
+    }
+  };
+}
+
+export function createOpenCodeRunner({
+  dbPath = resolveOpenCodeDb(),
+  getPermissionMode = () => 'workspace',
+  onEvent = () => {},
+  onApprovalRequest = null,
+  command,
+  onProcessExit = () => {},
+  useServer = true
+} = {}) {
   const bin = command || resolveBinary('opencode', 'STACK_AGY_OPENCODE_BIN').command;
   const activeProcs = new Map();
+  const listSummaryCache = new Map();
+  const server = useServer ? createOpenCodeServerClient({ bin, onEvent, onApprovalRequest }) : null;
+  let lastDbError = '';
 
   function openDb() {
     if (!fs.existsSync(dbPath)) return null;
-    try { return new DatabaseSync(dbPath, { readOnly: true }); } catch { return null; }
+    try {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      lastDbError = '';
+      return db;
+    } catch (e) {
+      lastDbError = String(e?.message || e);
+      return null;
+    }
   }
 
   function querySession(id) {
@@ -422,18 +744,23 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
       if (!row) return null;
       const msgs = db.prepare('SELECT * FROM session_message WHERE session_id = ? ORDER BY seq ASC, time_created ASC').all(id);
       const parts = db.prepare('SELECT * FROM session_part WHERE session_id = ? ORDER BY time_created ASC, ordinal ASC').all(id);
-      return parseOpenCodeSession(row, msgs, parts, { active: activeProcs.has(id), contextLimits: loadOpenCodeContextLimits(process.env, dbPath) });
-    } catch {
+      return parseOpenCodeSession(row, msgs, parts, {
+        active: activeProcs.has(id) || Boolean(server?.isActive(id)),
+        contextLimits: loadOpenCodeContextLimits(process.env, dbPath)
+      });
+    } catch (e) {
+      lastDbError = String(e?.message || e);
+      onEvent({ runner: 'opencode', sessionId: id, type: 'degraded', payload: { reason: `OpenCode DB 解析失败：${lastDbError}` } });
       return null;
     } finally {
       db.close();
     }
   }
 
-  function spawnRun({ cwd, text, sessionId = '', options = {}, standalone = false }) {
+  function spawnRunFallback({ cwd, text, sessionId = '', options = {}, standalone = false }) {
     const args = ['run', '--format', 'json'];
     if (standalone) args.push('--standalone');
-    if (getPermissionMode() === 'auto') args.push('--auto');
+    if (getPermissionMode() === 'workspace') args.push('--auto');
     if (sessionId) args.push('--session', sessionId);
     else args.push('--title', taskTitle(text).slice(0, 80));
     if (options.model) args.push('--model', String(options.model));
@@ -442,22 +769,30 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
     args.push(text);
 
     return new Promise((resolve, reject) => {
-      const child = spawn(bin, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
+      const child = spawn(bin, args, { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
       let resolved = false;
       let capturedId = sessionId;
       let errBuf = '';
 
-      const finish = (id) => {
+      const finish = (id, receiptKind) => {
         if (resolved) return;
         resolved = true;
         clearTimeout(timer);
         if (id) activeProcs.set(id, { child, pid: child.pid, startedAt: Date.now() });
-        resolve({ id, turn: String(Date.now()), pid: child.pid, title: taskTitle(text) });
+        resolve({
+          id,
+          turn: String(Date.now()),
+          pid: child.pid,
+          pgid: child.pid,
+          procComm: 'opencode',
+          receipt: receiptKind,
+          title: taskTitle(text)
+        });
       };
 
       const timer = setTimeout(() => {
         if (resolved) return;
-        if (capturedId) finish(capturedId);
+        if (capturedId) finish(capturedId, 'assumed');
         else {
           resolved = true;
           reject(Object.assign(new Error('等待 OpenCode 返回会话 ID 超时。'), { uncertain: true }));
@@ -465,8 +800,8 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
       }, 15000);
 
       if (sessionId) {
-        // 续轮已知 sessionId，短等确认进程启动无立即报错
-        setTimeout(() => { if (!resolved && child.exitCode === null) finish(sessionId); }, 400);
+        // FIX-22: 续轮 CLI 降级模式下，未收到确认事件前标记为 assumed（落 uncertain 待对账）
+        setTimeout(() => { if (!resolved && child.exitCode === null) finish(sessionId, 'assumed'); }, 400);
       }
 
       const rl = readline.createInterface({ input: child.stdout });
@@ -475,7 +810,7 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
           const found = extractSessionIdFromJsonLine(line);
           if (found) {
             capturedId = found;
-            finish(found);
+            finish(found, 'confirmed');
           }
         }
       });
@@ -499,7 +834,7 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
         if (!resolved) {
           resolved = true;
           if (capturedId) {
-            resolve({ id: capturedId, turn: String(Date.now()), pid: child.pid, title: taskTitle(text) });
+            resolve({ id: capturedId, turn: String(Date.now()), pid: child.pid, pgid: child.pid, procComm: 'opencode', receipt: 'confirmed', title: taskTitle(text) });
           } else {
             const msg = errBuf.trim() || `OpenCode 启动失败（退出码 ${code ?? 'unknown'}）`;
             reject(Object.assign(new Error(msg), { retryStandalone: !standalone }));
@@ -512,10 +847,12 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
   return {
     id: 'opencode',
     label: RUNNER_META.opencode.label,
-    capabilities: RUNNER_META.opencode.capabilities,
+    capabilities: { ...RUNNER_META.opencode.capabilities },
     get dataSource() { return dbPath; },
+    get degradedReason() { return lastDbError; },
     exists() { return fs.existsSync(dbPath); },
-    isActive(id) { return activeProcs.has(id); },
+    isActive(id) { return activeProcs.has(id) || Boolean(server?.isActive(id)); },
+    // FIX-10: 列表不扫描 session_part，改用 session_v2 轻量摘要 + 缓存
     list({ days = 3, dispatches, query = '', limit } = {}) {
       const db = openDb();
       if (!db) return [];
@@ -527,10 +864,13 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
         const contextLimits = loadOpenCodeContextLimits(process.env, dbPath);
         for (const row of rows) {
           if (dispatches && !dispatches.has(row.id)) continue;
-          const msgs = db.prepare('SELECT * FROM session_message WHERE session_id = ? ORDER BY seq ASC, time_created ASC').all(row.id);
-          const parts = db.prepare('SELECT * FROM session_part WHERE session_id = ? ORDER BY time_created ASC, ordinal ASC').all(row.id);
-          const parsed = parseOpenCodeSession(row, msgs, parts, { active: activeProcs.has(row.id), contextLimits });
-          const summary = parsed.summary;
+          const active = activeProcs.has(row.id) || Boolean(server?.isActive(row.id));
+          const stamp = `${row.time_updated}:${row.time_busy}:${row.time_idle}:${active}`;
+          let summary = listSummaryCache.get(row.id)?.stamp === stamp ? { ...listSummaryCache.get(row.id).summary } : null;
+          if (!summary) {
+            summary = buildOpenCodeListSummary(row, { active, contextLimits });
+            listSummaryCache.set(row.id, { stamp, summary });
+          }
           const customTitle = dispatches?.get(row.id);
           if (customTitle) summary.title = customTitle;
           if (q && !`${summary.title} ${summary.project} ${summary.cwd} ${summary.model} ${summary.id}`.toLowerCase().includes(q)) continue;
@@ -538,7 +878,8 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
           if (limit && out.length >= limit) break;
         }
         return out;
-      } catch {
+      } catch (e) {
+        lastDbError = String(e?.message || e);
         return [];
       } finally {
         db.close();
@@ -563,10 +904,15 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
       }
       let files = parsed.files;
       let workspaceScanLimited = false;
+      // FIX-02: 传参修正为 [{ cwd, intervals: [[startMs, endMs]] }] 并标注 source:'workspace'
       if (includeWorkspaceFiles && !files.length && parsed.summary.cwd) {
-        const scanned = scanWorkspaceFiles(parsed.summary.cwd, parsed.summary.startedAt, parsed.summary.lastEventAt);
-        files = scanned.files;
-        workspaceScanLimited = scanned.limited;
+        const startMs = Date.parse(parsed.summary.startedAt) || 0;
+        const endMs = (Date.parse(parsed.summary.lastEventAt) || Date.now()) + 2000;
+        if (startMs > 0 && endMs >= startMs) {
+          const scanned = scanWorkspaceFiles([{ cwd: parsed.summary.cwd, intervals: [[startMs, endMs]] }]);
+          files = scanned.files.map((f) => ({ path: f.path, type: 'update', source: 'workspace' }));
+          workspaceScanLimited = scanned.limited;
+        }
       }
       return {
         summary: { ...parsed.summary, file: dbPath },
@@ -586,42 +932,75 @@ export function createOpenCodeRunner({ dbPath = resolveOpenCodeDb(), getPermissi
       if (!meta) return null;
       return { ...meta, full: parsed.fullBySeq.get(seq) ?? meta.preview };
     },
+    // FIX-01: 适配 toPreviewState 并统一走 previewSessionFile
     previewFile(id, targetPath, opts = {}) {
       const parsed = querySession(id);
       if (!parsed) return null;
-      const cwd = parsed.summary.cwd;
-      if (opts.replyLink) return previewWorkspaceFile(cwd, targetPath);
-      return previewSessionFile(cwd, targetPath, parsed.files);
+      const previewState = toPreviewState({
+        cwd: parsed.summary.cwd,
+        files: parsed.files,
+        items: parsed.items,
+        finalMessage: parsed.summary.finalMessage,
+        lastAgentMessage: parsed.summary.lastAgentMessage
+      });
+      return previewSessionFile(previewState, targetPath, Boolean(opts.replyLink));
     },
     validateId(id) {
       return typeof id === 'string' && id.trim().length >= 6;
     },
+    async listModels() {
+      if (server) {
+        try {
+          const res = await server.listModels();
+          if (res.models.length) return res;
+        } catch { /* fallback to CLI */ }
+      }
+      return { runner: 'opencode', defaultModel: '', models: [] };
+    },
     async startThread({ cwd, text, options = {} }) {
+      if (server) {
+        try {
+          return await server.startSession({ cwd, text, options });
+        } catch {
+          // 降级回退到 CLI
+        }
+      }
       try {
-        return await spawnRun({ cwd, text, options, standalone: false });
+        return await spawnRunFallback({ cwd, text, options, standalone: false });
       } catch (e) {
-        if (e.retryStandalone) return spawnRun({ cwd, text, options, standalone: true });
+        if (e.retryStandalone) return spawnRunFallback({ cwd, text, options, standalone: true });
         throw e;
       }
     },
     async continueThread({ id, cwd, text, options = {} }) {
+      if (server) {
+        try {
+          return await server.continueSession({ id, text, options });
+        } catch {
+          // 降级回退到 CLI
+        }
+      }
       try {
-        return await spawnRun({ cwd, text, sessionId: id, options, standalone: false });
+        return await spawnRunFallback({ cwd, text, sessionId: id, options, standalone: false });
       } catch (e) {
-        if (e.retryStandalone) return spawnRun({ cwd, text, sessionId: id, options, standalone: true });
+        if (e.retryStandalone) return spawnRunFallback({ cwd, text, sessionId: id, options, standalone: true });
         throw e;
       }
     },
-    stop(id) {
+    async stop(id) {
+      if (server?.isActive(id)) {
+        const ok = await server.interrupt(id);
+        if (ok) return true;
+      }
       const entry = activeProcs.get(id);
       if (!entry) return false;
-      try { entry.child.kill('SIGTERM'); } catch { /* ignore */ }
       activeProcs.delete(id);
-      return true;
+      return killProcessGroup(entry.pid, { expectedComm: 'opencode' });
     },
     close() {
-      for (const { child } of activeProcs.values()) {
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      server?.close();
+      for (const { pid } of activeProcs.values()) {
+        killProcessGroup(pid, { expectedComm: 'opencode' });
       }
       activeProcs.clear();
     }

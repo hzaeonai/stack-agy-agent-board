@@ -23,4 +23,4 @@ if [ -z "$NODE_BIN" ]; then
   echo "stack-agy-agent-board: 未找到 node 可执行文件（需要 Node 22.13+）" >&2
   exit 127
 fi
-exec "$NODE_BIN" "$@"
+exec "$NODE_BIN" --disable-warning=ExperimentalWarning "$@"

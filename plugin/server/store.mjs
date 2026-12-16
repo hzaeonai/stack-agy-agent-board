@@ -5,18 +5,18 @@ import { RUNNER_IDS } from './runners/registry.mjs';
 
 export const PLUGIN_NAME = 'stack-agy-agent-board';
 export const DEFAULT_SETTINGS = {
-  version: 1,
+  version: 2,
   language: 'auto',
   days: 3,
   pollSec: 3,
   defaultRunner: 'codex',
-  permissionMode: 'auto',
-  injectProgressHint: true,
-  syncGlobalProgress: true
+  permissionMode: 'workspace',
+  injectProgressHint: false,
+  syncGlobalProgress: false
 };
 
 const LANGS = new Set(['auto', 'zh-CN', 'zh-TW', 'en']);
-const PERM_MODES = new Set(['auto', 'strict']);
+const PERM_MODES = new Set(['readonly', 'workspace', 'strict']);
 
 export function sanitizeSettings(raw = {}) {
   const out = { ...DEFAULT_SETTINGS };
@@ -27,6 +27,7 @@ export function sanitizeSettings(raw = {}) {
   if (Number.isFinite(poll)) out.pollSec = poll === 0 ? 0 : Math.min(60, Math.max(2, Math.round(poll)));
   if (RUNNER_IDS.includes(raw.defaultRunner)) out.defaultRunner = raw.defaultRunner;
   if (PERM_MODES.has(raw.permissionMode)) out.permissionMode = raw.permissionMode;
+  else if (raw.permissionMode === 'auto') out.permissionMode = 'workspace';
   if (typeof raw.injectProgressHint === 'boolean') out.injectProgressHint = raw.injectProgressHint;
   if (typeof raw.syncGlobalProgress === 'boolean') out.syncGlobalProgress = raw.syncGlobalProgress;
   return out;

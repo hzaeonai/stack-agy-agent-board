@@ -2,11 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { clip, PREVIEW_CHARS, FULL_CHARS, STALE_MS, taskTitle } from '../codex-sessions.mjs';
-import { previewSessionFile, previewWorkspaceFile } from '../file-preview.mjs';
+import { previewSessionFile, toPreviewState } from '../file-preview.mjs';
 import { scanWorkspaceFiles } from '../workspace-files.mjs';
 import { calcChecklistProgress, computeTokenMetrics, extractTextProgress } from '../progress.mjs';
+import { killProcessGroup } from '../security.mjs';
 import { loadPiContextLimits, lookupContextWindow, RUNNER_META, redactText, resolveBinary } from './registry.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -314,7 +316,7 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
     model,
     effort,
     sandbox: 'workspace',
-    approval: 'auto',
+    approval: 'policy',
     title: redactText(title),
     status,
     startedAt: startedAt || (mtimeMs ? new Date(mtimeMs).toISOString() : ''),
@@ -340,17 +342,179 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
   return { summary, turns, files, items, promptSeq, lastSeq: seq, fullBySeq };
 }
 
-export function createPiRunner({ sessionsDir = resolvePiSessionsDir(), getPermissionMode = () => 'auto', command, onProcessExit = () => {} } = {}) {
+/** WP-2 (FIX-19): 长驻 Pi RPC 子进程通道（pi --mode rpc），全程消费 stdout，零死锁 */
+function createPiRpcSession({ bin, id, cwd, isResume = false, options = {}, permissionMode = 'workspace', onEvent = () => {}, onApprovalRequest = null, onExit = () => {} }) {
+  const args = ['--mode', 'rpc'];
+  // A-8 实测：--approve 仅用于信任项目本地文件，不作工具审批；readonly 档位通过官方 --tools 限制为只读工具
+  if (permissionMode === 'readonly') {
+    args.push('--tools', 'read,grep,find,ls');
+  }
+  if (isResume) args.push('--session', id);
+  else args.push('--session-id', id);
+  if (options.model) args.push('--model', String(options.model));
+  if (options.thinking) args.push('--thinking', String(options.thinking));
+
+  const child = spawn(bin, args, { cwd, detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+  let serial = 0;
+  let streaming = false;
+  let closed = false;
+  const pending = new Map();
+  let errBuf = '';
+
+  function sendRaw(obj) {
+    if (closed || !child.stdin?.writable) return;
+    child.stdin.write(`${JSON.stringify(obj)}\n`);
+  }
+
+  function request(type, payload = {}, timeoutMs = 20000) {
+    const reqId = `req-${++serial}`;
+    return new Promise((resolve, reject) => {
+      if (closed) return reject(new Error('Pi RPC 会话已关闭'));
+      const timer = setTimeout(() => {
+        pending.delete(reqId);
+        reject(Object.assign(new Error(`等待 Pi RPC ${type} 回执超时`), { uncertain: true }));
+      }, timeoutMs);
+      pending.set(reqId, { resolve, reject, timer });
+      sendRaw({ id: reqId, type, ...payload });
+    });
+  }
+
+  const rl = readline.createInterface({ input: child.stdout });
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try { msg = JSON.parse(trimmed); } catch { return; }
+
+    if (msg.type === 'response' && msg.id && pending.has(msg.id)) {
+      const entry = pending.get(msg.id);
+      pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.success === false) entry.reject(new Error(String(msg.error || `Pi RPC ${msg.command} 失败`)));
+      else entry.resolve(msg.data ?? {});
+      return;
+    }
+
+    if (msg.type === 'extension_ui_request') {
+      // A-8：确认前默认拒绝自动批准，交由安全网关审计
+      const verdict = typeof onApprovalRequest === 'function'
+        ? onApprovalRequest({ runner: 'pi', sessionId: id, action: 'extension_ui', command: String(msg.title || msg.method || '') })
+        : { decision: 'decline', reason: 'Pi 扩展交互默认拒绝自动批准' };
+      sendRaw({
+        type: 'extension_ui_response',
+        id: msg.id,
+        cancelled: verdict.decision !== 'accept',
+        confirmed: verdict.decision === 'accept'
+      });
+      return;
+    }
+
+    if (msg.type === 'agent_start' || msg.type === 'turn_start') {
+      streaming = true;
+      onEvent({ runner: 'pi', sessionId: id, turnId: String(msg.turnId || ''), type: 'turn.started', payload: {} });
+    } else if (msg.type === 'agent_settled' || msg.type === 'agent_end') {
+      streaming = false;
+      const reason = String(msg.stopReason || msg.reason || 'completed');
+      const evType = reason === 'aborted' ? 'turn.aborted' : reason === 'error' ? 'turn.failed' : 'turn.completed';
+      onEvent({ runner: 'pi', sessionId: id, type: evType, payload: { stopReason: reason, error: msg.error || '' } });
+      // A-14：轮次结束时顺带拉取一次官方 stats 更新用量与上下文（失败静默降级）
+      request('get_session_stats', {}, 5000).then((stats) => {
+        if (stats?.tokens) {
+          onEvent({
+            runner: 'pi',
+            sessionId: id,
+            type: 'usage.updated',
+            payload: {
+              input: stats.tokens.input || 0,
+              cached: stats.tokens.cacheRead || 0,
+              output: stats.tokens.output || 0,
+              total: stats.tokens.total || 0,
+              cost: stats.cost || 0,
+              contextUsed: stats.contextUsage?.tokens ?? null,
+              contextWindow: stats.contextUsage?.contextWindow ?? null
+            }
+          });
+        }
+      }).catch(() => {});
+    } else if (msg.type === 'tool_execution_end') {
+      onEvent({
+        runner: 'pi',
+        sessionId: id,
+        type: 'item.upserted',
+        payload: {
+          kind: msg.toolName === 'bash' ? 'command' : (msg.toolName === 'edit' || msg.toolName === 'write' ? 'file' : 'other'),
+          title: String(msg.toolName || 'tool'),
+          status: msg.isError ? 'failed' : 'completed'
+        }
+      });
+    }
+  });
+
+  child.stderr.on('data', (chunk) => {
+    if (errBuf.length < 4000) errBuf += chunk.toString('utf8');
+  });
+
+  child.on('close', (code) => {
+    closed = true;
+    streaming = false;
+    for (const { reject, timer } of pending.values()) {
+      clearTimeout(timer);
+      reject(new Error(errBuf.trim() || `Pi RPC 进程退出（code=${code ?? 'unknown'}）`));
+    }
+    pending.clear();
+    onExit(code);
+  });
+
+  return {
+    id,
+    pid: child.pid,
+    get isStreaming() { return streaming && !closed; },
+    get closed() { return closed; },
+    request,
+    async prompt(message, { action = 'new' } = {}) {
+      const cmdType = action === 'steer' ? 'steer' : action === 'queue' ? 'follow_up' : 'prompt';
+      const data = await request(cmdType, { message });
+      streaming = true;
+      return data;
+    },
+    async abort() {
+      if (closed) return false;
+      try {
+        await request('abort', {}, 5000);
+        streaming = false;
+        return true;
+      } catch {
+        return killProcessGroup(child.pid, { expectedComm: 'pi' });
+      }
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      try { child.stdin?.end(); } catch { /* ignore */ }
+      killProcessGroup(child.pid, { expectedComm: 'pi' });
+    }
+  };
+}
+
+export function createPiRunner({
+  sessionsDir = resolvePiSessionsDir(),
+  getPermissionMode = () => 'workspace',
+  onEvent = () => {},
+  onApprovalRequest = null,
+  command,
+  onProcessExit = () => {}
+} = {}) {
   const bin = command || resolveBinary('pi', 'STACK_AGY_PI_BIN').command;
-  const activeProcs = new Map();
+  const activeSessions = new Map();
   const cache = new Map();
 
   function loadFile(info) {
-    const stamp = `${info.size}:${info.mtimeMs}:${activeProcs.has(info.id)}`;
+    const active = Boolean(activeSessions.get(info.id)?.isStreaming);
+    const stamp = `${info.size}:${info.mtimeMs}:${active}`;
     const cached = cache.get(info.file);
     if (cached?.stamp === stamp) return cached.data;
     const raw = fs.readFileSync(info.file, 'utf8');
-    const data = parsePiJsonl(raw, { file: info.file, size: info.size, mtimeMs: info.mtimeMs, active: activeProcs.has(info.id), contextLimits: loadPiContextLimits() });
+    const data = parsePiJsonl(raw, { file: info.file, size: info.size, mtimeMs: info.mtimeMs, active, contextLimits: loadPiContextLimits() });
     if (!data.summary.id) data.summary.id = info.id;
     cache.set(info.file, { stamp, data });
     return data;
@@ -361,60 +525,35 @@ export function createPiRunner({ sessionsDir = resolvePiSessionsDir(), getPermis
     return listPiSessionFiles(sessionsDir, { days: 30 }).find((f) => f.id === key) || null;
   }
 
-  function spawnPi({ id, cwd, text, isResume = false, options = {} }) {
-    const args = ['--mode', 'json', '-p'];
-    if (getPermissionMode() === 'auto') args.push('--approve');
-    if (isResume) args.push('--session', id);
-    else args.push('--session-id', id);
-    if (options.model) args.push('--model', String(options.model));
-    if (options.thinking) args.push('--thinking', String(options.thinking));
-    args.push('--', text);
-
-    return new Promise((resolve, reject) => {
-      const child = spawn(bin, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
-      let settled = false;
-      let errBuf = '';
-
-      activeProcs.set(id, { child, pid: child.pid, startedAt: Date.now() });
-
-      const readyTimer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          resolve({ id, turn: String(Date.now()), pid: child.pid, title: taskTitle(text) });
-        }
-      }, 350);
-
-      child.stderr.on('data', (chunk) => {
-        if (errBuf.length < 4000) errBuf += chunk.toString('utf8');
-      });
-
-      child.on('error', (err) => {
-        clearTimeout(readyTimer);
-        activeProcs.delete(id);
-        if (!settled) { settled = true; reject(err); }
-      });
-
-      child.on('close', (code) => {
-        clearTimeout(readyTimer);
-        const cur = activeProcs.get(id);
-        if (cur?.child === child) activeProcs.delete(id);
-        onProcessExit('pi', id, code);
-        if (!settled) {
-          settled = true;
-          if (code === 0) resolve({ id, turn: String(Date.now()), pid: child.pid, title: taskTitle(text) });
-          else reject(new Error(errBuf.trim() || `Pi 启动失败（退出码 ${code ?? 'unknown'}）`));
-        }
-      });
+  function ensureRpcSession({ id, cwd, isResume = false, options = {} }) {
+    const key = id.toLowerCase();
+    const existing = activeSessions.get(key);
+    if (existing && !existing.closed) return existing;
+    const sess = createPiRpcSession({
+      bin,
+      id: key,
+      cwd,
+      isResume,
+      options,
+      permissionMode: getPermissionMode(),
+      onEvent,
+      onApprovalRequest,
+      onExit: (code) => {
+        if (activeSessions.get(key) === sess) activeSessions.delete(key);
+        onProcessExit('pi', key, code);
+      }
     });
+    activeSessions.set(key, sess);
+    return sess;
   }
 
   return {
     id: 'pi',
     label: RUNNER_META.pi.label,
-    capabilities: RUNNER_META.pi.capabilities,
+    capabilities: { ...RUNNER_META.pi.capabilities },
     get dataSource() { return sessionsDir; },
     exists() { return fs.existsSync(sessionsDir); },
-    isActive(id) { return activeProcs.has(String(id || '').toLowerCase()); },
+    isActive(id) { return Boolean(activeSessions.get(String(id || '').toLowerCase())?.isStreaming); },
     list({ days = 3, dispatches, query = '', limit } = {}) {
       const files = listPiSessionFiles(sessionsDir, { days });
       const q = String(query || '').trim().toLowerCase();
@@ -450,10 +589,15 @@ export function createPiRunner({ sessionsDir = resolvePiSessionsDir(), getPermis
       }
       let files = parsed.files;
       let workspaceScanLimited = false;
+      // FIX-02: 正确传递 [{ cwd, intervals: [[startMs, endMs]] }] 并标注 source:'workspace'
       if (includeWorkspaceFiles && !files.length && parsed.summary.cwd) {
-        const scanned = scanWorkspaceFiles(parsed.summary.cwd, parsed.summary.startedAt, parsed.summary.lastEventAt);
-        files = scanned.files;
-        workspaceScanLimited = scanned.limited;
+        const startMs = Date.parse(parsed.summary.startedAt) || 0;
+        const endMs = (Date.parse(parsed.summary.lastEventAt) || Date.now()) + 2000;
+        if (startMs > 0 && endMs >= startMs) {
+          const scanned = scanWorkspaceFiles([{ cwd: parsed.summary.cwd, intervals: [[startMs, endMs]] }]);
+          files = scanned.files.map((f) => ({ path: f.path, type: 'update', source: 'workspace' }));
+          workspaceScanLimited = scanned.limited;
+        }
       }
       return {
         summary: parsed.summary,
@@ -474,36 +618,62 @@ export function createPiRunner({ sessionsDir = resolvePiSessionsDir(), getPermis
       if (!meta) return null;
       return { ...meta, full: parsed.fullBySeq.get(seq) ?? meta.preview };
     },
+    // FIX-01: 适配 toPreviewState，统一走 previewSessionFile 校验链接与越界
     previewFile(id, targetPath, opts = {}) {
       const info = findFile(id);
       if (!info) return null;
       const parsed = loadFile(info);
-      if (opts.replyLink) return previewWorkspaceFile(parsed.summary.cwd, targetPath);
-      return previewSessionFile(parsed.summary.cwd, targetPath, parsed.files);
+      const previewState = toPreviewState({
+        cwd: parsed.summary.cwd,
+        files: parsed.files,
+        items: parsed.items,
+        finalMessage: parsed.summary.finalMessage,
+        lastAgentMessage: parsed.summary.lastAgentMessage
+      });
+      return previewSessionFile(previewState, targetPath, Boolean(opts.replyLink));
     },
     validateId(id) {
       return UUID_RE.test(String(id || ''));
     },
+    async listModels() {
+      const temp = createPiRpcSession({ bin, id: crypto.randomUUID(), cwd: process.cwd(), permissionMode: 'readonly' });
+      try {
+        const data = await temp.request('get_available_models', {}, 6000);
+        const list = Array.isArray(data?.models) ? data.models : [];
+        const models = list.map((m) => (m?.provider && m?.id ? `${m.provider}/${m.id}` : (m?.id || ''))).filter(Boolean);
+        return { runner: 'pi', defaultModel: models[0] || '', models: [...new Set(models)] };
+      } catch {
+        return { runner: 'pi', defaultModel: '', models: [] };
+      } finally {
+        temp.close();
+      }
+    },
     async startThread({ cwd, text, options = {} }) {
       const id = crypto.randomUUID().toLowerCase();
-      return spawnPi({ id, cwd, text, isResume: false, options });
+      const sess = ensureRpcSession({ id, cwd, isResume: false, options });
+      await sess.prompt(text, { action: 'new' });
+      return { id, turn: String(Date.now()), pid: sess.pid, pgid: sess.pid, procComm: 'pi', receipt: 'confirmed', title: taskTitle(text) };
     },
-    async continueThread({ id, cwd, text, options = {} }) {
-      return spawnPi({ id: String(id).toLowerCase(), cwd, text, isResume: true, options });
+    async continueThread({ id, cwd, action = 'resume', text, options = {} }) {
+      const key = String(id).toLowerCase();
+      const sess = ensureRpcSession({ id: key, cwd, isResume: true, options });
+      if (options.thinking) {
+        try { await sess.request('set_thinking_level', { level: String(options.thinking) }, 4000); } catch { /* ignore */ }
+      }
+      await sess.prompt(text, { action });
+      return { id: key, turn: String(Date.now()), pid: sess.pid, pgid: sess.pid, procComm: 'pi', receipt: 'confirmed' };
     },
-    stop(id) {
+    async stop(id) {
       const key = String(id || '').toLowerCase();
-      const entry = activeProcs.get(key);
-      if (!entry) return false;
-      try { entry.child.kill('SIGTERM'); } catch { /* ignore */ }
-      activeProcs.delete(key);
-      return true;
+      const sess = activeSessions.get(key);
+      if (!sess) return false;
+      return sess.abort();
     },
     close() {
-      for (const { child } of activeProcs.values()) {
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      for (const sess of activeSessions.values()) {
+        sess.close();
       }
-      activeProcs.clear();
+      activeSessions.clear();
     }
   };
 }

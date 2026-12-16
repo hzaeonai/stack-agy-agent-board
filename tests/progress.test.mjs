@@ -509,23 +509,23 @@ test('progress-mcp.mjs 真实子进程 stdio JSON-RPC 端到端测试', async ()
   }
 });
 
-test('store 的 injectProgressHint 默认开启并持久化布尔值', () => {
-  assert.equal(DEFAULT_SETTINGS.injectProgressHint, true);
-  assert.equal(sanitizeSettings({}).injectProgressHint, true);
+test('store 的 injectProgressHint 默认关闭并持久化布尔值（FIX-16）', () => {
+  assert.equal(DEFAULT_SETTINGS.injectProgressHint, false);
+  assert.equal(sanitizeSettings({}).injectProgressHint, false);
   assert.equal(sanitizeSettings({ injectProgressHint: false }).injectProgressHint, false);
   assert.equal(sanitizeSettings({ injectProgressHint: true }).injectProgressHint, true);
-  assert.equal(sanitizeSettings({ injectProgressHint: 'false' }).injectProgressHint, true);
+  assert.equal(sanitizeSettings({ injectProgressHint: 'true' }).injectProgressHint, false);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-settings-'));
   try {
     const store = createStore(tmp);
-    assert.equal(store.loadSettings().injectProgressHint, true);
-    const off = store.saveSettings({ injectProgressHint: false });
-    assert.equal(off.injectProgressHint, false);
-    assert.equal(createStore(tmp).loadSettings().injectProgressHint, false);
+    assert.equal(store.loadSettings().injectProgressHint, false);
     const on = store.saveSettings({ injectProgressHint: true });
     assert.equal(on.injectProgressHint, true);
     assert.equal(createStore(tmp).loadSettings().injectProgressHint, true);
+    const off = store.saveSettings({ injectProgressHint: false });
+    assert.equal(off.injectProgressHint, false);
+    assert.equal(createStore(tmp).loadSettings().injectProgressHint, false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -570,12 +570,14 @@ test('派发时仅向 runner 注入提示词，命令草稿与任务标题保留
   });
 
   try {
-    // 1. 默认开启：dispatch_agent_task(new) 注入提示词，但标题与 commands.text 保持原文
+    // 1. 开启 injectProgressHint 后：dispatch_agent_task(new) 注入提示词，但标题与 commands.text 保持原文
+    await handleToolCall('app_save_settings', { settings: { injectProgressHint: true } }, ctx);
     const prompt1 = '实现三层进度体系';
     const r1 = await handleToolCall('dispatch_agent_task', { runner: 'codex', prompt: prompt1 }, ctx);
     assert.ok(!r1.isError);
     assert.equal(calls[0].kind, 'start');
     assert.equal(calls[0].params.text, `${prompt1}\n${PROGRESS_HINT_PROMPT}`);
+    assert.ok(r1.content[0].text.includes('附加进度汇报提示'));
     assert.equal(ctx.controls.tasks('codex').get(threadId), taskTitle(prompt1));
     assert.equal(ctx.controls.tasks('codex').get(threadId), prompt1);
 
@@ -778,29 +780,29 @@ test('syncGlobalProgress 自动写入并清理 opencode.json 的 mcp.servers.sta
   }
 });
 
-test('store 的 syncGlobalProgress 默认开启并持久化布尔值', () => {
-  assert.equal(DEFAULT_SETTINGS.syncGlobalProgress, true);
-  assert.equal(sanitizeSettings({}).syncGlobalProgress, true);
+test('store 的 syncGlobalProgress 默认关闭并持久化布尔值（FIX-07）', () => {
+  assert.equal(DEFAULT_SETTINGS.syncGlobalProgress, false);
+  assert.equal(sanitizeSettings({}).syncGlobalProgress, false);
   assert.equal(sanitizeSettings({ syncGlobalProgress: false }).syncGlobalProgress, false);
   assert.equal(sanitizeSettings({ syncGlobalProgress: true }).syncGlobalProgress, true);
-  assert.equal(sanitizeSettings({ syncGlobalProgress: 'false' }).syncGlobalProgress, true);
+  assert.equal(sanitizeSettings({ syncGlobalProgress: 'true' }).syncGlobalProgress, false);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-sync-settings-'));
   try {
     const store = createStore(tmp);
-    assert.equal(store.loadSettings().syncGlobalProgress, true);
-    const off = store.saveSettings({ syncGlobalProgress: false });
-    assert.equal(off.syncGlobalProgress, false);
-    assert.equal(createStore(tmp).loadSettings().syncGlobalProgress, false);
+    assert.equal(store.loadSettings().syncGlobalProgress, false);
     const on = store.saveSettings({ syncGlobalProgress: true });
     assert.equal(on.syncGlobalProgress, true);
     assert.equal(createStore(tmp).loadSettings().syncGlobalProgress, true);
+    const off = store.saveSettings({ syncGlobalProgress: false });
+    assert.equal(off.syncGlobalProgress, false);
+    assert.equal(createStore(tmp).loadSettings().syncGlobalProgress, false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('createRuntime 启动自动同步，app_save_settings 切换 syncGlobalProgress 并返回 globalProgressSync', async () => {
+test('createRuntime 默认零改动全局配置，仅在 STACK_AGY_SYNC_GLOBAL_PROGRESS=1 时同步且不可被 MCP 工具覆写（FIX-07）', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-sync-runtime-'));
   try {
     const env = isolatedEnv(tmp);
@@ -813,40 +815,38 @@ test('createRuntime 启动自动同步，app_save_settings 切换 syncGlobalProg
     const ocUser = '# 已有 OpenCode 规则\n';
     fs.writeFileSync(ocFile, ocUser, 'utf8');
 
-    const ctx = createRuntime({ dataDir: path.join(tmp, 'data'), defaultCwd: tmp, env });
+    // 默认关闭：不改动用户全局配置文件
+    const ctxOff = createRuntime({ dataDir: path.join(tmp, 'data-off'), defaultCwd: tmp, env });
     try {
-      // 默认开启：初始化时即自动同步到已存在的 执行器 目录
-      assert.equal(ctx.globalProgressSync?.enabled, true);
-      assert.equal(ctx.globalProgressSync?.targets.opencode.status, 'synced');
-      assert.equal(ctx.globalProgressSync?.targets.codex.status, 'synced');
-      assert.equal(ctx.globalProgressSync?.targets.pi.status, 'skipped');
+      assert.equal(ctxOff.globalProgressSync, null);
+      assert.equal(fs.readFileSync(ocFile, 'utf8'), ocUser);
+      assert.equal(fs.existsSync(codexFile), false);
+      const savedAttempt = await handleToolCall('app_save_settings', { settings: { syncGlobalProgress: true } }, ctxOff);
+      assert.equal(savedAttempt.structuredContent.settings.syncGlobalProgress, false);
+    } finally {
+      ctxOff.controls.close();
+    }
+
+    // 显式开启 env：启动自动同步并生成备份
+    const ctxOn = createRuntime({
+      dataDir: path.join(tmp, 'data-on'),
+      defaultCwd: tmp,
+      env: { ...env, STACK_AGY_SYNC_GLOBAL_PROGRESS: '1' }
+    });
+    try {
+      assert.equal(ctxOn.globalProgressSync?.enabled, true);
+      assert.equal(ctxOn.globalProgressSync?.targets.opencode.status, 'synced');
+      assert.equal(ctxOn.globalProgressSync?.targets.codex.status, 'synced');
+      assert.equal(ctxOn.globalProgressSync?.targets.pi.status, 'skipped');
       assert.ok(fs.readFileSync(ocFile, 'utf8').includes(PROGRESS_BLOCK_START));
+      assert.ok(fs.existsSync(`${ocFile}.stack-agy.bak`));
       assert.ok(fs.readFileSync(codexFile, 'utf8').includes(PROGRESS_BLOCK_START));
 
-      const state = await handleToolCall('app_get_state', {}, ctx);
+      const state = await handleToolCall('app_get_state', {}, ctxOn);
       assert.equal(state.structuredContent.settings.syncGlobalProgress, true);
-      assert.equal(state.structuredContent.globalProgressSync.enabled, true);
-      assert.equal(state.structuredContent.globalProgressSync.targets.codex.status, 'synced');
-
-      const savedOff = await handleToolCall('app_save_settings', { settings: { syncGlobalProgress: false } }, ctx);
-      assert.equal(savedOff.structuredContent.settings.syncGlobalProgress, false);
-      assert.equal(savedOff.structuredContent.globalProgressSync.enabled, false);
-      assert.equal(savedOff.structuredContent.globalProgressSync.targets.opencode.status, 'removed');
-      assert.equal(savedOff.structuredContent.globalProgressSync.targets.codex.status, 'removed');
-      assert.equal(savedOff.structuredContent.globalProgressSync.targets.pi.status, 'skipped');
-      assert.equal(fs.readFileSync(ocFile, 'utf8'), ocUser);
-      assert.ok(!fs.readFileSync(codexFile, 'utf8').includes(PROGRESS_BLOCK_START));
-      assert.equal(createStore(ctx.store.dataDir).loadSettings().syncGlobalProgress, false);
-
-      const savedOn = await handleToolCall('app_save_settings', { settings: { syncGlobalProgress: true } }, ctx);
-      assert.equal(savedOn.structuredContent.settings.syncGlobalProgress, true);
-      assert.equal(savedOn.structuredContent.globalProgressSync.enabled, true);
-      assert.equal(savedOn.structuredContent.globalProgressSync.targets.opencode.status, 'synced');
-      assert.equal(savedOn.structuredContent.globalProgressSync.targets.codex.status, 'synced');
-      assert.ok(fs.readFileSync(ocFile, 'utf8').includes(PROGRESS_BLOCK_START));
-      assert.equal(ctx.globalProgressSync.enabled, true);
+      assert.equal(state.structuredContent.security.envManaged, true);
     } finally {
-      ctx.controls.close();
+      ctxOn.controls.close();
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

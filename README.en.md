@@ -60,31 +60,37 @@ The server also exposes several `app_*` tools reserved for the UI; they are not 
 
 ## How the runners differ
 
-| Runner | What the panel can do | Local dependency |
-| --- | --- | --- |
-| Codex | Mid-turn steering, next-turn queueing, `solo` / `parallel` / `review` collaboration modes, sub-agent sessions; no mid-run abort | The `codex` CLI and its session folder |
-| OpenCode | Resume, next-turn queue, abort a running task; pick an agent, a model, or an isolated Git worktree | The `opencode` CLI and its session database |
-| Pi | Resume, next-turn queue, abort a running task; pick a thinking level (off to max) | The `pi` CLI and its session logs |
+| Runner | Control channel | What the panel can do | Local dependency |
+| --- | --- | --- | --- |
+| Codex | `codex app-server` (WebSocket over UDS) | Mid-turn steering (`steer`), next-turn queueing, official `turn/interrupt` abort, `solo`/`parallel`/`review` collaboration modes, isolated Git worktree, sub-agent sessions | `codex` CLI and its session folder |
+| OpenCode | `opencode serve` (HTTP + Basic Auth + SSE `/api/event`, CLI fallback) | Resume, next-turn queue, official `/api/session/{id}/interrupt` abort, permission gateway reply, agent/model selection, isolated Git worktree | `opencode` CLI and DB (`opencode debug paths db`) |
+| Pi | `pi --mode rpc` (persistent JSONL channel) | Mid-turn steering (`steer`), resume, next-turn queue (`follow_up`), official `abort`, thinking level (off to max), isolated Git worktree | `pi` CLI and session logs |
 
-Model lists are read from your local config when the panel opens: Codex `config.toml` and `models.json`, `opencode models`, and `pi --list-models`, each cached for 60 seconds. Leaving the field empty keeps the runner's own default; the plugin never hard-codes model names. A missing runner shows as "未检测到本机 CLI" and leaves the others usable.
+Model lists query each runner's official API first (Codex `model/list`, OpenCode `/api/model`, Pi `get_available_models`) and fall back to local config/CLI output with a 60s cache. Leaving the model empty uses each runner's own default; no model names are hard-coded.
 
-## Self-contained progress and usage metrics
+## Task truth store, process control & secondary usage metrics
 
-No third-party progress app is required — the plugin ships its own progress and metrics stack for all three runners:
+Task dispatch, live process control, abortability and auditability come first; context & usage metrics are strictly secondary:
 
-- **Three-layer progress tracking**: combines native checklist/plan calculation (Codex `update_plan`, OpenCode `todowrite`), a bundled zero-dependency MCP server (`plugin/server/progress-mcp.mjs`, exposing `report_progress` and supporting OpenCode 2.x nested `execute` calls), and lightweight inline progress markers (`[progress: 45% stage note]`).
-- **Out-of-the-box global sync**: both "Auto-inject progress hint on dispatch" and "Sync global progress reporting" are enabled by default. Only existing local CLI config folders receive a managed comment block in `AGENTS.md` (plus `mcp.servers.stack_agy_progress` in `opencode.json` for OpenCode), so tasks launched directly from the terminal also report live progress; turning the toggle off cleanly removes the managed entries without touching your own config.
-- **Normalized real usage metrics**: aligns total input (including cache), cumulative tokens, cache hit rate, output speed (`tok/s`), turns & steps and cost across all three runners. OpenCode context limits are resolved by merging its built-in `models-dev` catalog in `opencode.db` with custom models in `opencode.json`.
+- **Event-driven truth store**: all dispatches, events and audit trails are persisted in local `tasks.sqlite` (SQLite WAL). Live events and receipts drive state transitions; historical logs are backfill-only and never overwrite event state. Unconfirmed receipts (`assumed`) land in `uncertain` until reconciled by events.
+- **Process lifecycle persistence**: child processes run in detached process groups with PID/PGID persisted in SQLite. On server restart, surviving processes are adopted so tasks remain abortable without leaving orphans.
+- **Three-layer progress tracking**: supports native checklists (`update_plan` / `todowrite`), bundled zero-dependency `progress-mcp.mjs`, and inline markers (`[progress: 45% stage]`). Both prompt hint injection (`injectProgressHint`) and global config sync (`syncGlobalProgress`) are **off by default** for zero-intrusion operation.
+- **Context & usage (graceful degradation)**: prefers live events and official APIs (such as Pi `get_session_stats`), then backfill; missing fields display `—` without triggering full log scans. List payloads are slimmed and polling adapts between 3s (running) and 30s (idle).
 
 <a id="privacy"></a>
 
 ## Privacy and safety
 
-- **No uploads**: the plugin has no outbound channel. Conversation text, code and dispatch content stay on your machine.
-- **Minimal local access**: session timelines and usage are read strictly read-only from Codex `~/.codex/sessions`, OpenCode `~/.local/share/opencode/opencode.db`, Pi `~/.pi/agent` and Antigravity conversation records. Only when "Sync global progress reporting" is enabled does the plugin write a managed comment block to existing CLI `AGENTS.md` files (and `mcp.servers.stack_agy_progress` in `opencode.json`), which is cleanly removed if you disable the toggle.
-- **Redaction before display**: `Bearer` tokens, `api_key` / `password` / `secret` assignments, `sk-…` keys and GitHub tokens become `[redacted]` before reaching the panel or an MCP result.
-- **Local data**: settings and dispatch records live in `${PLUGIN_DATA}`, falling back to `~/.gemini/config/plugin-data/stack-agy-agent-board`. The directory is created with mode `0700`, and `settings.json` plus `dispatch.sqlite` use `0600`. Delete the folder to reset.
-- **Weigh auto-approval first**: the default permission mode lets runners edit files and run commands in the workspace without interactive prompts. When unsure, switch to "严格模式" in settings and rely on each CLI's own confirmation flow.
+- **No uploads & read-only backfill**: zero outbound telemetry; historical session stores are read-only.
+- **Env-only security controls (tamper-proof from MCP tools/UI)**:
+  - `STACK_AGY_PERMISSION_MODE`: `readonly` (Pi `--tools read,grep,find,ls`, Codex `read-only` sandbox) | `workspace` (default) | `strict` (declines auto-approval).
+  - `STACK_AGY_ALLOWED_ROOTS`: colon/comma-separated workspace allowlist (defaults to current workspace); verified via `realpath`, rejecting `/`, `$HOME`, `/Users`, `/home`, `/tmp`.
+  - `STACK_AGY_SYNC_GLOBAL_PROGRESS`: default `0` (zero edits to global CLI config); set `1` to opt in, with `.stack-agy.bak` backup before writes.
+  - `STACK_AGY_STOP_CODEX_DAEMON`: default `0`; set `1` to stop the Codex app-server daemon on exit.
+- **Unified approval gateway & audit**: evaluates approval requests across all three runners, blocks dangerous commands (`rm -rf /`, `mkfs`, `dd ... of=/dev/`, `git push --force`, `curl|wget ... | sh`, `sudo`, writes to `~/.ssh`/`~/.aws`/`.env`), records every decision in the `audit` table and surfaces denials in the panel.
+- **Unified redaction**: `plugin/server/redact.mjs` redacts Bearer/Basic tokens, secret assignments, API keys, JWTs, PEM private keys and URL credentials across timelines, file previews and task summaries.
+- **Universal worktree isolation**: passing `worktree: true` to `dispatch_agent_task` isolates runs in a detached `git worktree` across all three runners.
+- **Local storage & rendering**: `${PLUGIN_DATA}` (`0700`) stores `settings.json`, `dispatch.sqlite` and `tasks.sqlite` (`0600`). Note that `ui://` interactive panels render in Antigravity App only.
 
 <a id="quick-start"></a>
 

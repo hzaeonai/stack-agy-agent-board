@@ -4,18 +4,19 @@ import { DatabaseSync } from 'node:sqlite';
 import { taskTitle } from './codex-sessions.mjs';
 import { appendProgressHint } from './progress.mjs';
 import { isValidRunner } from './runners/registry.mjs';
+import { createTaskStore } from './task-store.mjs';
+import {
+  createTaskWorktree,
+  evaluateApproval,
+  isProcessAlive,
+  killProcessGroup,
+  resolveSecurityConfig,
+  validateAllowedCwd
+} from './security.mjs';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const modes = new Set(['solo', 'parallel', 'review']);
 const terminal = new Set(['completed', 'aborted', 'failed']);
-
-function projectDir(input, fallback = '') {
-  const target = (typeof input === 'string' && input.trim()) ? input.trim() : fallback;
-  if (!target || !path.isAbsolute(target)) throw Error('请输入项目的绝对路径。');
-  const dir = fs.realpathSync(target);
-  if (!fs.statSync(dir).isDirectory()) throw Error('项目路径必须是目录。');
-  return dir;
-}
 
 function parseOptions(raw) {
   if (!raw) return {};
@@ -23,17 +24,31 @@ function parseOptions(raw) {
   try { return JSON.parse(raw); } catch { return {}; }
 }
 
-export function createControls({ dataDir, runners, external, defaultCwd = process.cwd(), interval = 3000, getInjectProgressHint = () => false }) {
+export function createControls({
+  dataDir,
+  runners,
+  external,
+  defaultCwd = process.cwd(),
+  interval = 3000,
+  getInjectProgressHint = () => false,
+  taskStore: injectedTaskStore,
+  securityConfig: injectedSecurity,
+  env = process.env
+}) {
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const security = injectedSecurity || resolveSecurityConfig(env, defaultCwd);
+  const taskStore = injectedTaskStore || createTaskStore(dataDir);
+
   const file = path.join(dataDir, 'dispatch.sqlite');
   const db = new DatabaseSync(file);
-  fs.chmodSync(file, 0o600);
+  try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
   db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS tasks(
       runner TEXT NOT NULL DEFAULT 'codex',
       id TEXT NOT NULL,
       title TEXT NOT NULL,
       cwd TEXT NOT NULL,
+      worktree_path TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(runner, id)
     );
@@ -48,6 +63,7 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
       mode TEXT NOT NULL,
       options TEXT NOT NULL DEFAULT '{}',
       pid INTEGER,
+      receipt TEXT NOT NULL DEFAULT 'confirmed',
       state TEXT NOT NULL,
       turn TEXT,
       error TEXT,
@@ -64,6 +80,19 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
       note TEXT,
       PRIMARY KEY(runner, parent, child)
     );`);
+
+  // 兼容旧版 dispatch.sqlite 增量列
+  for (const sql of [
+    "ALTER TABLE tasks ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE commands ADD COLUMN receipt TEXT NOT NULL DEFAULT 'confirmed'"
+  ]) {
+    try { db.exec(sql); } catch { /* column already exists */ }
+  }
+
+  function projectDir(input, fallback = '') {
+    const target = (typeof input === 'string' && input.trim()) ? input.trim() : fallback;
+    return validateAllowedCwd(target, security);
+  }
 
   const get = (key) => db.prepare('SELECT * FROM commands WHERE key=?').get(key);
   const pending = (runner, id) => db.prepare(
@@ -101,7 +130,74 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
     );
   }
 
-  function onCodexEvent(method, { threadId, item }) {
+  // WP-1 (FIX-25): TaskService 是 TaskStore 的唯一写库者
+  function ingestEvent(rawEvent, source = 'event') {
+    const ev = taskStore.applyEvent(rawEvent, source);
+    if (!ev) return null;
+    if (source === 'event' && ev.sessionId && ['turn.started', 'turn.completed', 'turn.aborted', 'turn.failed', 'session.started'].includes(ev.type)) {
+      // 事件到达时，将同会话的 uncertain 命令对账升级为 sent
+      const turnId = ev.turnId || String(ev.payload?.turnId || '');
+      if (turnId) {
+        db.prepare("UPDATE commands SET state='sent', receipt='confirmed', turn=coalesce(nullif(turn,''), ?), error=NULL WHERE runner=? AND thread=? AND state='uncertain'")
+          .run(turnId, ev.runner, ev.sessionId);
+      } else {
+        db.prepare("UPDATE commands SET state='sent', receipt='confirmed', error=NULL WHERE runner=? AND thread=? AND state='uncertain'")
+          .run(ev.runner, ev.sessionId);
+      }
+    }
+    return ev;
+  }
+
+  // WP-3 (FIX-26): 统一审批网关入口，评估并落 audit 表
+  function handleApprovalRequest({ runner, sessionId = '', turnId = '', action = 'command', command = '', filePath = '', cwd = '' }) {
+    ingestEvent({
+      runner,
+      sessionId,
+      turnId,
+      type: 'permission.requested',
+      payload: { action, target: command || filePath || '', decision: 'requested', source: 'runner' }
+    }, 'event');
+    const verdict = evaluateApproval({
+      permissionMode: security.permissionMode,
+      action,
+      command,
+      filePath,
+      cwd,
+      allowedRoots: security.allowedRoots
+    });
+    ingestEvent({
+      runner,
+      sessionId,
+      turnId,
+      type: 'permission.resolved',
+      payload: {
+        action,
+        target: command || filePath || '',
+        decision: verdict.decision,
+        reason: verdict.reason,
+        source: verdict.source
+      }
+    }, 'event');
+    return verdict;
+  }
+
+  function onCodexEvent(method, params = {}) {
+    const { threadId, item, turn, turnId } = params;
+    if (threadId && method === 'thread/started') {
+      ingestEvent({ runner: 'codex', sessionId: threadId, type: 'session.started', payload: { status: 'running' } });
+    } else if (threadId && method === 'turn/started') {
+      ingestEvent({ runner: 'codex', sessionId: threadId, turnId: turn?.id || turnId || '', type: 'turn.started', payload: {} });
+    } else if (threadId && method === 'turn/completed') {
+      const st = turn?.status || params.status || 'completed';
+      const type = st === 'interrupted' || st === 'aborted' ? 'turn.aborted' : st === 'failed' ? 'turn.failed' : 'turn.completed';
+      ingestEvent({
+        runner: 'codex',
+        sessionId: threadId,
+        turnId: turn?.id || turnId || '',
+        type,
+        payload: { stopReason: st, error: turn?.error?.message || params.error?.message || '' }
+      });
+    }
     if (!threadId || method !== 'item/completed' || !item) return;
     if (!db.prepare("SELECT 1 FROM commands WHERE runner='codex' AND thread=?").get(threadId)) return;
     if (item.type === 'collabAgentToolCall') {
@@ -117,6 +213,22 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
     }
   }
 
+  // WP-4 (FIX-08): 启动时 adopt 持久化进程，检查存活状态
+  function adoptProcesses() {
+    for (const row of taskStore.listActiveProcessSessions()) {
+      if (!row.pid) continue;
+      if (!isProcessAlive(row.pid)) {
+        ingestEvent({
+          runner: row.runner,
+          sessionId: row.id,
+          type: 'degraded',
+          payload: { status: 'stale', reason: '进程已退出（服务重启对账）' }
+        });
+      }
+    }
+  }
+  adoptProcesses();
+
   function reconcile(runner, id) {
     const drv = runners[runner];
     if (!drv?.deliveryEvidence) return;
@@ -124,7 +236,7 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
     if (!evidence) return;
     for (const row of db.prepare("SELECT key FROM commands WHERE runner=? AND thread=? AND state IN ('uncertain','sending')").all(runner, id)) {
       const turn = evidence.receipts.get(row.key);
-      if (turn) db.prepare("UPDATE commands SET state='sent',turn=?,error=NULL WHERE key=?").run(turn, row.key);
+      if (turn) db.prepare("UPDATE commands SET state='sent',receipt='confirmed',turn=?,error=NULL WHERE key=?").run(turn, row.key);
     }
     for (const agent of evidence.agents || []) recordAgent(runner, id, agent.child, agent.title, agent.state, agent.note);
   }
@@ -132,10 +244,16 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
   function state(runner, id, detail) {
     reconcile(runner, id);
     const drv = runners[runner];
+    const stored = taskStore.getSession(runner, id);
     const last = detail?.turns?.at(-1);
-    const active = last?.status === 'running' || Boolean(drv?.isActive?.(id));
+    const activeByProc = Boolean(drv?.isActive?.(id)) || Boolean(stored?.pid && isProcessAlive(stored.pid));
+    const activeByEvent = stored?.source === 'event' && stored?.status === 'running';
+    const active = activeByProc || activeByEvent || last?.status === 'running';
+
     const head = db.prepare("SELECT turn FROM commands WHERE runner=? AND thread=? AND state='sent' AND action!='steer' ORDER BY stamp DESC LIMIT 1").get(runner, id);
-    const ahead = Boolean(head?.turn && head.turn !== last?.id && !detail?.turns?.some((t) => t.id === head.turn) && runner === 'codex');
+    // FIX-14: ahead 判定改能力位 turnStrict，不再硬编码 runner === 'codex'
+    const turnStrict = Boolean(drv?.capabilities?.turnStrict);
+    const ahead = Boolean(head?.turn && head.turn !== last?.id && !detail?.turns?.some((t) => t.id === head.turn) && turnStrict);
     const turn = ahead ? head.turn : last?.id || head?.turn || '';
     const canSteer = Boolean(drv?.capabilities?.steer);
     const action = (ahead || active) ? (canSteer && ourTurn(runner, id, turn) ? 'steer' : 'queue') : 'resume';
@@ -156,17 +274,24 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
       runner,
       action,
       turn,
-      canStop: Boolean(active && drv?.capabilities?.stop),
+      canStop: Boolean(active && (drv?.capabilities?.stop || stored?.pid)),
       pending: cmd ? { key: cmd.key, state: cmd.state, text: cmd.text, mode: cmd.mode, error: cmd.error } : null,
-      agents
+      agents,
+      audit: taskStore.listAudit({ runner, sessionId: id, limit: 20 })
     };
   }
 
   function receipt(row) {
-    if (row.state === 'failed' || row.state === 'uncertain') throw Error(row.error);
+    if (row.state === 'failed') throw Error(row.error);
+    if (row.state === 'uncertain') {
+      if (row.receipt === 'assumed') {
+        return { runner: row.runner, id: row.thread, state: 'uncertain', receipt: 'assumed', turn: row.turn };
+      }
+      throw Error(row.error);
+    }
     if (row.state === 'sending') throw Error('该指令正在等待回执，请稍后重试。');
     if (row.state === 'withdrawn') throw Error('该排队指令已撤回。');
-    return { runner: row.runner, id: row.thread, state: row.state, turn: row.turn };
+    return { runner: row.runner, id: row.thread, state: row.state, receipt: row.receipt || 'confirmed', turn: row.turn };
   }
 
   async function deliver(cmd) {
@@ -177,32 +302,90 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
     const options = parseOptions(cmd.options);
     // 只在交给底层 runner 的指令上注入进度提示；commands.text 与 tasks.title 始终保留用户原文。
     const execText = appendProgressHint(cmd.text, Boolean(getInjectProgressHint()));
+    let execCwd = cmd.cwd;
+    let worktreePath = '';
+
+    // FIX-05: 三端通用 worktree 隔离
+    if (cmd.action === 'new' && options.worktree && !drv.handlesOwnWorktree) {
+      const wt = createTaskWorktree(cmd.cwd, dataDir, cmd.key);
+      execCwd = wt.worktreePath;
+      worktreePath = wt.worktreePath;
+    }
+
     try {
       let res;
       if (cmd.action === 'new') {
         sendingTurn = true;
-        res = await drv.startThread({ cwd: cmd.cwd, mode: cmd.mode, text: execText, key: cmd.key, options });
+        res = await drv.startThread({ cwd: execCwd, mode: cmd.mode, text: execText, key: cmd.key, options });
         id = res.id;
+        const rcpt = res.receipt === 'assumed' ? 'assumed' : 'confirmed';
+        // FIX-22: assumed 一律落 uncertain，不得落 sent
+        const cmdState = rcpt === 'confirmed' ? 'sent' : 'uncertain';
         db.exec('BEGIN IMMEDIATE');
         try {
-          db.prepare("UPDATE commands SET thread=?,pid=?,state='sent',turn=?,error=NULL WHERE key=?").run(id, res.pid || null, res.turn, cmd.key);
-          db.prepare('INSERT OR REPLACE INTO tasks(runner,id,title,cwd,created_at) VALUES(?,?,?,?,?)').run(
-            cmd.runner, id, taskTitle(cmd.text), cmd.cwd, Date.now()
+          db.prepare('UPDATE commands SET thread=?,pid=?,receipt=?,state=?,turn=?,error=? WHERE key=?')
+            .run(id, res.pid || null, rcpt, cmdState, res.turn || '', rcpt === 'assumed' ? '回执待事件对账确认' : null, cmd.key);
+          db.prepare('INSERT OR REPLACE INTO tasks(runner,id,title,cwd,worktree_path,created_at) VALUES(?,?,?,?,?,?)').run(
+            cmd.runner, id, taskTitle(cmd.text), execCwd, worktreePath, Date.now()
           );
           db.exec('COMMIT');
         } catch (e) { db.exec('ROLLBACK'); throw Object.assign(e, { uncertain: true }); }
+
+        if (rcpt === 'confirmed') {
+          ingestEvent({
+            runner: cmd.runner,
+            sessionId: id,
+            turnId: res.turn || '',
+            type: 'session.started',
+            payload: {
+              title: taskTitle(cmd.text),
+              cwd: execCwd,
+              status: 'running',
+              pid: res.pid || null,
+              pgid: res.pgid || res.pid || null,
+              procComm: res.procComm || cmd.runner,
+              worktreePath
+            }
+          }, 'event');
+          if (res.turn) {
+            ingestEvent({ runner: cmd.runner, sessionId: id, turnId: res.turn, type: 'turn.started', payload: {} }, 'event');
+          }
+        } else {
+          // assumed 回执不伪造权威事件，仅落进程元数据供重启 adopt 与中止，等待真实事件对账升级
+          taskStore.upsertSessionMeta(cmd.runner, id, {
+            title: taskTitle(cmd.text),
+            cwd: execCwd,
+            status: 'running',
+            pid: res.pid || null,
+            pgid: res.pgid || res.pid || null,
+            procComm: res.procComm || cmd.runner,
+            worktreePath
+          }, 'backfill');
+        }
       } else {
         sendingTurn = true;
-        res = await drv.continueThread({ id, cwd: cmd.cwd, previous: cmd.previous, action: cmd.action, mode: cmd.mode, text: execText, key: cmd.key, options });
-        db.prepare("UPDATE commands SET pid=?,state='sent',turn=?,error=NULL WHERE key=?").run(res.pid || null, res.turn, cmd.key);
+        res = await drv.continueThread({ id, cwd: execCwd, previous: cmd.previous, action: cmd.action, mode: cmd.mode, text: execText, key: cmd.key, options });
+        const rcpt = res.receipt === 'assumed' ? 'assumed' : 'confirmed';
+        const cmdState = rcpt === 'confirmed' ? 'sent' : 'uncertain';
+        db.prepare('UPDATE commands SET pid=?,receipt=?,state=?,turn=?,error=? WHERE key=?')
+          .run(res.pid || null, rcpt, cmdState, res.turn || '', rcpt === 'assumed' ? '回执待事件对账确认' : null, cmd.key);
+        if (rcpt === 'confirmed') {
+          ingestEvent({
+            runner: cmd.runner,
+            sessionId: id,
+            turnId: res.turn || '',
+            type: 'turn.started',
+            payload: { pid: res.pid || null }
+          }, 'event');
+        }
       }
       return receipt(get(cmd.key));
     } catch (e) {
       const uncertain = sendingTurn && e.uncertain;
       const tid = id || e.threadId;
       if (uncertain && tid && cmd.action === 'new') {
-        db.prepare('INSERT OR IGNORE INTO tasks(runner,id,title,cwd,created_at) VALUES(?,?,?,?,?)').run(
-          cmd.runner, tid, taskTitle(cmd.text), cmd.cwd, Date.now()
+        db.prepare('INSERT OR IGNORE INTO tasks(runner,id,title,cwd,worktree_path,created_at) VALUES(?,?,?,?,?,?)').run(
+          cmd.runner, tid, taskTitle(cmd.text), execCwd, worktreePath, Date.now()
         );
       }
       db.prepare('UPDATE commands SET state=?,error=? WHERE key=?').run(uncertain ? 'uncertain' : 'failed', String(e.message), cmd.key);
@@ -268,10 +451,33 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
     return { text: row.text, mode: row.mode };
   }
 
-  function stop(runner, id) {
+  async function stop(runner, id) {
     const drv = runners[runner];
-    if (!drv?.stop) return { stopped: false };
-    return { stopped: Boolean(drv.stop(id)) };
+    const stored = taskStore.getSession(runner, id);
+    const head = db.prepare("SELECT turn FROM commands WHERE runner=? AND thread=? AND state='sent' ORDER BY stamp DESC LIMIT 1").get(runner, id);
+    let stopped = false;
+    if (drv?.stop) {
+      stopped = Boolean(await drv.stop(id, { turnId: head?.turn || '' }));
+    }
+    if (!stopped && stored?.pid) {
+      stopped = killProcessGroup(stored.pid, { expectedComm: stored.proc_comm || runner });
+    }
+    if (stopped) {
+      ingestEvent({
+        runner,
+        sessionId: id,
+        turnId: head?.turn || '',
+        type: 'turn.aborted',
+        payload: { stopReason: 'user_aborted' }
+      });
+      ingestEvent({
+        runner,
+        sessionId: id,
+        type: 'session.ended',
+        payload: { status: 'aborted', stopReason: 'user_aborted' }
+      });
+    }
+    return { stopped };
   }
 
   async function tick() {
@@ -282,10 +488,12 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
       const drv = runners[cmd.runner];
       if (!drv) continue;
       if (drv.isActive?.(cmd.thread)) continue;
+      const stored = taskStore.getSession(cmd.runner, cmd.thread);
+      if (stored?.pid && isProcessAlive(stored.pid)) continue;
       const detail = drv.detail(cmd.thread, { maxItems: 0 });
       const last = detail?.turns?.at(-1);
       if (last && !terminal.has(last.status)) continue;
-      if (cmd.runner === 'codex' && last && cmd.previous && last.id !== cmd.previous) {
+      if (drv.capabilities?.turnStrict && last && cmd.previous && last.id !== cmd.previous) {
         db.prepare("UPDATE commands SET state='failed',error=? WHERE key=? AND state='queued'").run('原任务已开启其他轮次，请取回草稿核对后再发。', cmd.key);
         continue;
       }
@@ -302,6 +510,8 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
   timer.unref();
 
   return {
+    security,
+    taskStore,
     tasks,
     listTaskRows,
     state,
@@ -309,11 +519,14 @@ export function createControls({ dataDir, runners, external, defaultCwd = proces
     withdraw,
     stop,
     tick,
+    ingestEvent,
+    handleApprovalRequest,
     onCodexEvent,
     close() {
       clearInterval(timer);
       for (const drv of Object.values(runners)) drv.close?.();
       db.close();
+      if (!injectedTaskStore) taskStore.close();
     }
   };
 }

@@ -5,6 +5,9 @@ import zlib from 'node:zlib';
 import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
+import { redactText } from '../redact.mjs';
+
+export { redactText };
 
 const execFileAsync = promisify(execFile);
 
@@ -16,21 +19,21 @@ export const RUNNER_META = {
     label: 'Codex',
     envKey: 'STACK_AGY_CODEX_BIN',
     binName: 'codex',
-    capabilities: { steer: true, queue: true, stop: false, teamMode: true, model: true, agent: false, thinking: false, worktree: false }
+    capabilities: { steer: true, queue: true, stop: true, turnStrict: true, teamMode: true, model: true, agent: false, thinking: false, worktree: true }
   },
   opencode: {
     id: 'opencode',
     label: 'OpenCode',
     envKey: 'STACK_AGY_OPENCODE_BIN',
     binName: 'opencode',
-    capabilities: { steer: false, queue: true, stop: true, teamMode: false, model: true, agent: true, thinking: false, worktree: true }
+    capabilities: { steer: false, queue: true, stop: true, turnStrict: false, teamMode: false, model: true, agent: true, thinking: false, worktree: true }
   },
   pi: {
     id: 'pi',
     label: 'Pi',
     envKey: 'STACK_AGY_PI_BIN',
     binName: 'pi',
-    capabilities: { steer: false, queue: true, stop: true, teamMode: false, model: true, agent: false, thinking: true, worktree: false }
+    capabilities: { steer: true, queue: true, stop: true, turnStrict: false, teamMode: false, model: true, agent: false, thinking: true, worktree: true }
   }
 };
 
@@ -92,12 +95,7 @@ export function parseTaskKey(raw, fallbackRunner = 'codex') {
   return { runner: fallbackRunner, id: text };
 }
 
-export function redactText(value) {
-  return String(value ?? '')
-    .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [redacted]')
-    .replace(/(\b(?:[\w-]*[_-])?(?:password|passwd|api[_-]?key|access[_-]?token|auth[_-]?token|secret)["']?\s*[:=]\s*)("[^"\n]*"|'[^'\n]*'|[^\s,;}]+)/gi, '$1[redacted]')
-    .replace(/\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,})\b/g, '[redacted]');
-}
+// redactText 统一由 ../redact.mjs 提供并从顶部 re-export。
 
 function expandHome(p) {
   if (!p) return '';

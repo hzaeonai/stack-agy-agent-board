@@ -2,12 +2,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { clip } from './codex-sessions.mjs';
 import { createControls } from './controls.mjs';
 import { createDispatchIndex } from './dispatches.mjs';
 import { createStore, resolveDataDir } from './store.mjs';
 import { syncGlobalProgress as defaultSyncGlobalProgress } from './progress-sync.mjs';
+import { redactText } from './redact.mjs';
+import { resolveSecurityConfig } from './security.mjs';
+import { createTaskStore } from './task-store.mjs';
 import { detectRunners, isValidRunner, listRunnerModels, parseTaskKey, RUNNER_IDS, RUNNER_META } from './runners/registry.mjs';
 import { createCodexRunner } from './runners/codex.mjs';
 import { createOpenCodeRunner } from './runners/opencode.mjs';
@@ -19,7 +23,8 @@ const PROGRESS_MCP_PATH = path.resolve(__dirname, 'progress-mcp.mjs');
 
 export const APP_RESOURCE_URI = 'ui://stack-agy-agent-board/app.html';
 export const APP_MIME_TYPE = 'text/html;profile=mcp-app';
-export const SERVER_INFO = { name: 'stack-agy-agent-board', version: '0.1.0' };
+export const SERVER_INFO = { name: 'stack-agy-agent-board', version: '0.2.0' };
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
 
 const TITLES = { 'zh-CN': '代理任务', 'zh-TW': '代理任務', en: 'Agent Tasks' };
 
@@ -29,6 +34,20 @@ export function resolveLang(settingLang = 'auto', env = process.env) {
   if (raw.startsWith('zh_tw') || raw.startsWith('zh-tw') || raw.includes('hant')) return 'zh-TW';
   if (raw.startsWith('en')) return 'en';
   return 'zh-CN';
+}
+
+export function checkNodeEnvironment() {
+  const version = process.versions.node || '0.0.0';
+  const [major, minor] = version.split('.').map(Number);
+  const zstdSupported = typeof zlib.zstdDecompressSync === 'function';
+  const warnings = [];
+  if (major < 22 || (major === 22 && minor < 13)) {
+    warnings.push(`当前 Node 版本 ${version} 低于推荐版本 22.13+，部分功能可能降级`);
+  }
+  if (!zstdSupported) {
+    warnings.push('当前 Node 不支持 zlib.zstdDecompressSync，.zst 压缩的历史会话将降级显示');
+  }
+  return { version, zstdSupported, warnings };
 }
 
 let htmlCache = { target: '', stamp: '', content: '' };
@@ -47,7 +66,7 @@ export function readAppHtml() {
 }
 
 export function getServerCapabilities() {
-  return { tools: { listChanged: true }, resources: {} };
+  return { tools: { listChanged: true }, resources: {}, prompts: {}, logging: {} };
 }
 
 export function getResourcesList() {
@@ -76,12 +95,13 @@ export function describeTask(detail) {
   const s = detail.summary;
   const label = RUNNER_META[s.runner]?.label || s.runner || 'Agent';
   const lines = [
-    `${label} 会话 ${s.id}`,
-    `状态：${STATUS_ZH[s.status] || s.status}｜执行器：${label}｜模型：${s.model || '-'} ${s.effort || ''}`.trim(),
-    `目录：${s.cwd || '-'}`,
-    `开始：${s.startedAt || '-'}｜最近事件：${s.lastEventAt || '-'}｜耗时：${fmtDuration(s.elapsedMs)}｜轮次：${s.turns}`,
-    `统计：命令 ${s.counts.commands}（异常退出 ${s.counts.failedCommands}）｜改动文件 ${s.counts.filesTouched}｜MCP ${s.counts.mcp}｜搜索 ${s.counts.web}｜Token ${s.tokens.total}${s.tokens.cacheHitRate != null ? `｜缓存命中率 ${s.tokens.cacheHitRate}%` : ''}${s.tokens.tokensPerSec != null ? `｜输出速率 ${s.tokens.tokensPerSec} tok/s` : ''}${s.cost ? `｜费用 $${Number(s.cost).toFixed(4)}` : ''}`,
+    `${label} 会话 ${s.runner}:${s.id}`,
+    `状态：${STATUS_ZH[s.status] || s.status}${s.stopReason ? `（${s.stopReason}）` : ''}｜执行器：${label}｜模型：${s.model || '—'} ${s.effort || ''}`.trim(),
+    `目录：${s.cwd || '—'}`,
+    `开始：${s.startedAt || '—'}｜最近事件：${s.lastEventAt || '—'}｜耗时：${fmtDuration(s.elapsedMs)}｜轮次：${s.turns}`,
+    `统计：命令 ${s.counts.commands}（异常退出 ${s.counts.failedCommands}）｜改动文件 ${s.counts.filesTouched}｜MCP ${s.counts.mcp}｜搜索 ${s.counts.web}｜Token ${s.tokens?.reported ? s.tokens.total : '—'}${s.tokens?.cacheHitRate != null ? `｜缓存命中率 ${s.tokens.cacheHitRate}%` : ''}${s.tokens?.tokensPerSec != null ? `｜输出速率 ${s.tokens.tokensPerSec} tok/s` : ''}${s.cost ? `｜费用 $${Number(s.cost).toFixed(4)}` : ''}`,
     ...(s.progress != null ? [`最近上报进度：${s.progress}%`] : []),
+    ...(s.degradedReason ? [`降级提示：${s.degradedReason}`] : []),
     `任务：${clip(s.title, 300)}`
   ];
   const recent = (detail.items || []).filter((it) => KIND_ZH[it.kind]).slice(-8);
@@ -95,7 +115,7 @@ export function describeTask(detail) {
   if (detail.files?.length) lines.push(`改动文件：${detail.files.slice(0, 20).map((f) => `${f.type}:${f.path}`).join('，')}`);
   if (s.finalMessage) lines.push(`最终回复：\n${clip(s.finalMessage, 1500)}`);
   else if (s.lastAgentMessage) lines.push(`最新回复：\n${clip(s.lastAgentMessage, 600)}`);
-  return lines.join('\n');
+  return redactText(lines.join('\n'));
 }
 
 export function getToolsList(lang = resolveLang()) {
@@ -109,12 +129,12 @@ export function getToolsList(lang = resolveLang()) {
         type: 'object',
         properties: {
           runner: { type: 'string', enum: ['all', ...RUNNER_IDS], description: '可选，默认筛选的执行器' },
-          sessionId: { type: 'string', description: '可选，直接定位到指定会话 ID' }
+          sessionId: { type: 'string', description: '可选，直接定位到指定会话 ID（建议使用 runner:id）' }
         }
       },
+      // FIX-23: 移除废弃的 _meta["ui/resourceUri"]，仅保留标准 _meta.ui.resourceUri
       _meta: {
         ui: { resourceUri: APP_RESOURCE_URI },
-        'ui/resourceUri': APP_RESOURCE_URI,
         'com.google.antigravity/ui': {
           entrypoints: [
             { type: 'aux_pane', title },
@@ -126,7 +146,7 @@ export function getToolsList(lang = resolveLang()) {
     {
       name: 'dispatch_agent_task',
       title: '派发代理任务',
-      description: '向 Codex、OpenCode 或 Pi 派发异步任务（或传入 sessionId 续轮追问）。默认在当前工作区直接执行并自动批准工作区权限，返回会话 ID 供看板与 get_agent_task 追踪。',
+      description: '向 Codex、OpenCode 或 Pi 派发异步任务（或传入 sessionId 续轮追问）。受环境变量权限档位与工作区白名单保护，返回 runner:id 供看板与 get_agent_task 追踪。',
       inputSchema: {
         type: 'object',
         required: ['prompt'],
@@ -134,12 +154,12 @@ export function getToolsList(lang = resolveLang()) {
           runner: { type: 'string', enum: RUNNER_IDS, description: '目标执行器：codex / opencode / pi（留空使用设置中的默认执行器）' },
           prompt: { type: 'string', maxLength: 24000, description: '给目标代理的任务指令' },
           cwd: { type: 'string', description: '可选，项目绝对路径；留空默认使用当前工作区' },
-          sessionId: { type: 'string', description: '可选，续轮或追问已有任务时传入其会话 ID' },
+          sessionId: { type: 'string', description: '可选，续轮或追问已有任务时传入其会话 ID（建议使用 runner:id）' },
           mode: { type: 'string', enum: ['solo', 'parallel', 'review'], description: '可选，Codex 协作模式' },
           model: { type: 'string', description: '可选，指定模型名（Codex / OpenCode / Pi 均支持）；留空则沿用该执行器本机默认模型，绝不写死' },
           agent: { type: 'string', description: '可选，OpenCode 指定 Agent' },
           thinking: { type: 'string', description: '可选，Pi 指定思考深度（off/minimal/low/medium/high/xhigh/max）' },
-          worktree: { type: 'boolean', description: '可选，OpenCode 是否在独立 git worktree 中运行（默认 false）' }
+          worktree: { type: 'boolean', description: '可选，是否在独立 git worktree 中运行（三端通用，默认 false）' }
         }
       }
     },
@@ -151,7 +171,7 @@ export function getToolsList(lang = resolveLang()) {
         type: 'object',
         properties: {
           runner: { type: 'string', enum: RUNNER_IDS, description: '可选，指定执行器' },
-          sessionId: { type: 'string', description: '可选，会话 ID（可带 runner:id 前缀）' },
+          sessionId: { type: 'string', description: '可选，会话 ID（强烈建议带 runner:id 前缀）' },
           limit: { type: 'number', description: '不传 sessionId 时返回的最近任务条数（默认 5）' }
         }
       }
@@ -169,7 +189,7 @@ export function getToolsList(lang = resolveLang()) {
     {
       name: 'app_get_session',
       title: '会话详情',
-      description: '仅供 UI 调用：读取指定执行器与会话 ID 的摘要、时间线与控制态。',
+      description: '仅供 UI 调用：读取指定执行器与会话 ID 的摘要、时间线、审计记录与控制态。',
       inputSchema: {
         type: 'object',
         required: ['id'],
@@ -202,7 +222,7 @@ export function getToolsList(lang = resolveLang()) {
     {
       name: 'app_get_state',
       title: '读取面板状态',
-      description: '仅供 UI 调用：读取设置、执行器状态与默认工作区。',
+      description: '仅供 UI 调用：读取设置、安全策略、执行器状态与默认工作区。',
       inputSchema: { type: 'object', properties: {} },
       _meta: APP_ONLY
     },
@@ -241,7 +261,7 @@ export function getToolsList(lang = resolveLang()) {
     {
       name: 'app_stop_task',
       title: '中止运行中任务',
-      description: '仅供 UI 调用：中止正在运行的 OpenCode 或 Pi 后台任务。',
+      description: '仅供 UI 调用：通过三端官方通道中止正在运行的任务。',
       _meta: APP_ONLY,
       inputSchema: {
         type: 'object',
@@ -263,37 +283,42 @@ export function getToolsList(lang = resolveLang()) {
     {
       name: 'app_save_settings',
       title: '保存设置',
-      description: '仅供 UI 调用：保存设置（编辑即保存）。',
+      description: '仅供 UI 调用：保存界面偏好设置（权限档位与全局同步由环境变量只读控制）。',
       inputSchema: { type: 'object', properties: { settings: { type: 'object' } } },
       _meta: APP_ONLY
     }
   ];
 }
 
-function makePlaceholderSummary(row, active) {
-  const ts = new Date(row.created_at || Date.now()).toISOString();
+function makePlaceholderSummary(row, active, stored = null) {
+  const ts = new Date(stored?.started_at || row.created_at || Date.now()).toISOString();
+  const lastTs = new Date(stored?.last_event_at || row.created_at || Date.now()).toISOString();
+  const status = stored?.source === 'event' ? stored.status : (active ? 'running' : 'idle');
   return {
     id: row.id,
     runner: row.runner,
     file: '',
-    cwd: row.cwd,
-    project: path.basename((row.cwd || '').replace(/\/+$/, '')) || row.cwd,
+    cwd: stored?.cwd || row.cwd,
+    project: path.basename((stored?.cwd || row.cwd || '').replace(/\/+$/, '')) || row.cwd,
     source: 'exec',
     originator: row.runner,
     cliVersion: '',
     parentThreadId: '',
     agentNickname: '',
     agentPath: '',
-    model: '',
-    effort: '',
-    sandbox: 'auto',
-    approval: 'auto',
-    title: row.title,
-    status: active ? 'running' : 'idle',
+    model: stored?.model || '',
+    effort: stored?.effort || '',
+    sandbox: 'workspace',
+    approval: 'policy',
+    title: stored?.title || row.title,
+    status,
+    stopReason: stored?.stop_reason || '',
+    error: stored?.error || '',
+    degradedReason: stored?.degraded_reason || '',
     startedAt: ts,
-    lastEventAt: ts,
-    elapsedMs: Math.max(0, Date.now() - (row.created_at || Date.now())),
-    progress: null,
+    lastEventAt: lastTs,
+    elapsedMs: Math.max(0, Date.now() - (stored?.started_at || row.created_at || Date.now())),
+    progress: stored?.progress ?? null,
     turns: 1,
     currentTurnStartedAt: ts,
     counts: { commands: 0, failedCommands: 0, fileChanges: 0, mcp: 0, web: 0, messages: 0, subagents: 0, filesTouched: 0 },
@@ -301,13 +326,62 @@ function makePlaceholderSummary(row, active) {
     context: null,
     compactions: 0,
     steps: 0,
-    lastActivity: '任务已派发，等待日志写入…',
+    lastActivity: stored?.last_activity || '任务已派发，等待事件回报…',
     finalMessage: '',
     lastAgentMessage: '',
     panelTask: true,
     unsupported: false,
     sizeBytes: 0
   };
+}
+
+/** WP-1 (FIX-25): 用 TaskStore 权威事件状态覆盖回填摘要（事件优先于回填） */
+function overlayTaskStoreSummary(summary, taskStore) {
+  if (!summary || !taskStore) return summary;
+  const stored = taskStore.getSession(summary.runner, summary.id);
+  const usage = taskStore.getUsage(summary.runner, summary.id);
+  if (!stored && !usage) return summary;
+  const out = { ...summary };
+  if (stored) {
+    if (stored.source === 'event') {
+      out.status = stored.status;
+      if (stored.stop_reason) out.stopReason = stored.stop_reason;
+      if (stored.error) out.error = stored.error;
+      if (stored.progress != null) out.progress = stored.progress;
+    }
+    if (stored.degraded_reason) out.degradedReason = stored.degraded_reason;
+    if (stored.model && !out.model) out.model = stored.model;
+    if (stored.effort && !out.effort) out.effort = stored.effort;
+    if (stored.last_activity && !out.lastActivity) out.lastActivity = stored.last_activity;
+  }
+  if (usage && usage.source === 'event') {
+    if (usage.total_tokens > 0) {
+      out.tokens = {
+        ...out.tokens,
+        input: usage.input_tokens,
+        cached: usage.cached_tokens,
+        output: usage.output_tokens,
+        reasoning: usage.reasoning_tokens,
+        total: usage.total_tokens,
+        reported: true
+      };
+    }
+    if (usage.cost > 0) out.cost = usage.cost;
+    if (usage.context_used != null) {
+      out.context = {
+        used: usage.context_used,
+        window: usage.context_window ?? out.context?.window ?? null,
+        sampledAt: new Date(usage.sampled_at || Date.now()).toISOString()
+      };
+    }
+  }
+  return out;
+}
+
+/** FIX-12: 列表项瘦身，剔除大段文本字段减小响应体 */
+function slimSummary(s) {
+  const { finalMessage: _f, lastAgentMessage: _l, ...rest } = s;
+  return { ...rest, finalMessage: '', lastAgentMessage: '' };
 }
 
 export function createRuntime({
@@ -321,7 +395,10 @@ export function createRuntime({
   syncGlobalProgressFn: injectedSyncFn
 } = {}) {
   const store = createStore(dataDir);
-  const getPermissionMode = () => store.loadSettings().permissionMode;
+  const security = resolveSecurityConfig(env, defaultCwd);
+  const taskStore = createTaskStore(dataDir);
+  // FIX-03: 权限档位 env-only，不可经 MCP 工具修改
+  const getPermissionMode = () => security.permissionMode;
   const external = injectedDispatches || createDispatchIndex();
   const syncProgressFn = typeof injectedSyncFn === 'function'
     ? injectedSyncFn
@@ -343,15 +420,32 @@ export function createRuntime({
       };
     }
   };
-  if (syncEnabled) {
-    syncState.value = runSync(store.loadSettings().syncGlobalProgress);
+  // FIX-07: 全局配置同步默认关闭，仅当 STACK_AGY_SYNC_GLOBAL_PROGRESS=1 时同步
+  if (syncEnabled && security.syncGlobalProgress) {
+    syncState.value = runSync(true);
   }
 
   let controls;
+  const onRunnerEvent = (ev) => controls?.ingestEvent(ev, 'event');
+  const onApprovalRequest = (req) => controls?.handleApprovalRequest(req);
+
   const runners = injectedRunners || {
-    codex: createCodexRunner({ onEvent: (m, p) => controls?.onCodexEvent(m, p), getPermissionMode }),
-    opencode: createOpenCodeRunner({ getPermissionMode }),
-    pi: createPiRunner({ getPermissionMode })
+    codex: createCodexRunner({
+      onEvent: (m, p) => controls?.onCodexEvent(m, p),
+      getPermissionMode,
+      onApprovalRequest,
+      stopDaemonOnClose: security.stopCodexDaemon
+    }),
+    opencode: createOpenCodeRunner({
+      getPermissionMode,
+      onEvent: onRunnerEvent,
+      onApprovalRequest
+    }),
+    pi: createPiRunner({
+      getPermissionMode,
+      onEvent: onRunnerEvent,
+      onApprovalRequest
+    })
   };
 
   controls = createControls({
@@ -359,15 +453,22 @@ export function createRuntime({
     runners,
     external,
     defaultCwd,
+    taskStore,
+    securityConfig: security,
+    env,
     getInjectProgressHint: () => store.loadSettings().injectProgressHint
   });
+
   const runtime = {
     store,
+    security,
+    taskStore,
     runners,
     controls,
     external,
     defaultCwd,
     env,
+    nodeEnv: checkNodeEnvironment(),
     syncProgressFn,
     syncProgress: syncEnabled,
     getGlobalProgressSync: () => syncState.value,
@@ -381,16 +482,21 @@ export function createRuntime({
 }
 
 export async function handleToolCall(name, args = {}, ctx = {}) {
-  const { store, runners, controls, external, defaultCwd = process.cwd(), env = process.env } = ctx;
+  const { store, security, taskStore, runners, controls, external, defaultCwd = process.cwd(), env = process.env } = ctx;
+  const effectiveSecurity = security || resolveSecurityConfig(env, defaultCwd);
 
+  // FIX-11: 请求级 memo，避免单次 tool call 重复扫描外部派单索引
+  let memoDispatches = null;
   function mergedDispatches() {
+    if (memoDispatches) return memoDispatches;
     const ext = external?.() || { codex: new Map(), opencode: new Map(), pi: new Map() };
     const panel = controls?.tasks() || { codex: new Map(), opencode: new Map(), pi: new Map() };
     const out = {};
     for (const r of RUNNER_IDS) {
       out[r] = new Map([...(ext[r] || new Map()), ...(panel[r] || new Map())]);
     }
-    return { merged: out, panel };
+    memoDispatches = { merged: out, panel };
+    return memoDispatches;
   }
 
   function listAll({ days, runnerFilter = 'all', query = '' }) {
@@ -406,16 +512,17 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
       for (const s of list) {
         const key = `${r}:${s.id}`;
         seen.add(key);
-        rows.push({ ...s, runner: r, panelTask: panel[r].has(s.id) });
+        const enriched = overlayTaskStoreSummary({ ...s, runner: r, panelTask: panel[r].has(s.id) }, taskStore);
+        rows.push(enriched);
       }
-      // 刚派发但日志文件尚未落盘的任务，补入占位条目保证即时可见
       const q = String(query || '').trim().toLowerCase();
       for (const row of controls?.listTaskRows(r) || []) {
         const key = `${r}:${row.id}`;
         if (seen.has(key)) continue;
         if (Date.now() - (row.created_at || 0) > days * 86400000) continue;
         if (q && !`${row.title} ${row.cwd} ${row.id}`.toLowerCase().includes(q)) continue;
-        rows.push(makePlaceholderSummary(row, Boolean(drv.isActive?.(row.id))));
+        const stored = taskStore?.getSession(r, row.id) || null;
+        rows.push(makePlaceholderSummary(row, Boolean(drv.isActive?.(row.id)), stored));
       }
     }
 
@@ -423,15 +530,25 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     return rows;
   }
 
+  // FIX-13: 强制 runner:id 歧义检测
   function resolveTarget(rawId, explicitRunner) {
-    const parsed = parseTaskKey(rawId, isValidRunner(explicitRunner) ? explicitRunner : 'codex');
+    const text = String(rawId || '').trim();
+    const parsed = parseTaskKey(text, isValidRunner(explicitRunner) ? explicitRunner : 'codex');
     if (isValidRunner(explicitRunner)) return { runner: explicitRunner, id: parsed.id };
-    if (rawId && String(rawId).includes(':')) return parsed;
+    if (text.includes(':')) {
+      const prefix = text.slice(0, text.indexOf(':')).toLowerCase();
+      if (isValidRunner(prefix)) return { runner: prefix, id: text.slice(text.indexOf(':') + 1) };
+    }
     const { merged } = mergedDispatches();
+    const matches = [];
     for (const r of RUNNER_IDS) {
       const candidate = r === 'opencode' ? parsed.id : parsed.id.toLowerCase();
-      if (merged[r].has(candidate)) return { runner: r, id: candidate };
+      if (merged[r].has(candidate)) matches.push({ runner: r, id: candidate });
     }
+    if (matches.length > 1) {
+      throw new Error(`会话 ID「${text}」同时存在于多个执行器（${matches.map((m) => `${m.runner}:${m.id}`).join(' / ')}），请使用 runner:id 格式明确指定。`);
+    }
+    if (matches.length === 1) return matches[0];
     return parsed;
   }
 
@@ -487,10 +604,12 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
         options
       });
       const label = RUNNER_META[res.runner]?.label || res.runner;
+      const hintNote = settings.injectProgressHint ? '\n（已按设置附加进度汇报提示）' : '';
+      const rcptNote = res.receipt === 'assumed' ? '\n（回执为待对账状态，请稍后刷新确认）' : '';
       return {
         content: [{
           type: 'text',
-          text: `已派发给 ${label}（${action === 'new' ? '新任务' : action === 'queue' ? '排队下一轮' : '续轮'}）\n会话 ID：${res.runner}:${res.id}\n工作目录：${args?.cwd || defaultCwd}\n可用 get_agent_task 查询进度或在「代理任务」面板查看实时日志。`
+          text: `已派发给 ${label}（${action === 'new' ? '新任务' : action === 'queue' ? '排队下一轮' : '续轮'}）\n会话 ID：${res.runner}:${res.id}\n工作目录：${args?.cwd || defaultCwd}\n权限档位：${effectiveSecurity.permissionMode}${hintNote}${rcptNote}\n可用 get_agent_task 查询进度或在「代理任务」面板查看实时日志。`
         }],
         structuredContent: res
       };
@@ -507,29 +626,37 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
       if (!rows.length) return { content: [{ type: 'text', text: '最近 7 天暂无派发任务。' }] };
       const lines = rows.map((r) => {
         const label = RUNNER_META[r.runner]?.label || r.runner;
-        return `- [${label}] ${r.id}｜${STATUS_ZH[r.status] || r.status}｜${r.project || '-'}｜${clip(r.title, 70)}`;
+        return `- [${label}] ${r.runner}:${r.id}｜${STATUS_ZH[r.status] || r.status}｜${r.project || '—'}｜${clip(r.title, 70)}`;
       });
-      return { content: [{ type: 'text', text: `最近派发任务（${rows.length} 条）：\n${lines.join('\n')}` }] };
+      return { content: [{ type: 'text', text: redactText(`最近派发任务（${rows.length} 条）：\n${lines.join('\n')}`) }] };
     }
-    const { runner, id } = resolveTarget(rawId, args?.runner);
-    const drv = runners[runner];
-    const detail = drv?.detail(id, { maxItems: 16 });
-    if (!detail) {
-      const row = controls?.listTaskRows(runner).find((r) => r.id === id);
-      if (row) return { content: [{ type: 'text', text: describeTask({ summary: makePlaceholderSummary(row, Boolean(drv?.isActive?.(id))), items: [], files: [] }) }] };
-      return { isError: true, content: [{ type: 'text', text: `未找到会话：${runner}:${id}` }] };
+    try {
+      const { runner, id } = resolveTarget(rawId, args?.runner);
+      const drv = runners[runner];
+      const detail = drv?.detail(id, { maxItems: 16 });
+      if (!detail) {
+        const row = controls?.listTaskRows(runner).find((r) => r.id === id);
+        if (row) {
+          const stored = taskStore?.getSession(runner, id) || null;
+          return { content: [{ type: 'text', text: describeTask({ summary: makePlaceholderSummary(row, Boolean(drv?.isActive?.(id)), stored), items: [], files: [] }) }] };
+        }
+        return { isError: true, content: [{ type: 'text', text: `未找到会话：${runner}:${id}` }] };
+      }
+      const { merged, panel } = mergedDispatches();
+      detail.summary = overlayTaskStoreSummary(detail.summary, taskStore);
+      detail.summary.panelTask = panel[runner].has(id);
+      if (merged[runner].get(id)) detail.summary.title = merged[runner].get(id);
+      return { content: [{ type: 'text', text: describeTask(detail) }] };
+    } catch (e) {
+      return { isError: true, content: [{ type: 'text', text: String(e.message || e) }] };
     }
-    const { merged, panel } = mergedDispatches();
-    detail.summary.panelTask = panel[runner].has(id);
-    if (merged[runner].get(id)) detail.summary.title = merged[runner].get(id);
-    return { content: [{ type: 'text', text: describeTask(detail) }] };
   }
 
   if (name === 'app_list_sessions') {
     const settings = store.loadSettings();
     const days = Number(args?.days) || settings.days;
     const runnerFilter = args?.runner || 'all';
-    const sessions = listAll({ days, runnerFilter, query: args?.query || '' });
+    const sessions = listAll({ days, runnerFilter, query: args?.query || '' }).map(slimSummary);
     return {
       content: [{ type: 'text', text: `${sessions.length} 个会话` }],
       structuredContent: {
@@ -544,7 +671,11 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
   }
 
   if (name === 'app_get_session') {
-    const { runner, id } = resolveTarget(args?.id, args?.runner);
+    let target;
+    try { target = resolveTarget(args?.id, args?.runner); } catch (e) {
+      return { isError: true, content: [{ type: 'text', text: String(e.message || e) }] };
+    }
+    const { runner, id } = target;
     const drv = runners[runner];
     const { merged, panel } = mergedDispatches();
     const beforeSeq = Number.isSafeInteger(args?.beforeSeq) ? args.beforeSeq : 0;
@@ -553,21 +684,31 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     if (!detail) {
       const row = controls?.listTaskRows(runner).find((r) => r.id === id);
       if (row) {
-        detail = { summary: makePlaceholderSummary(row, Boolean(drv?.isActive?.(id))), turns: [], files: [], items: [], promptSeq: 0, omittedBefore: 0, lastSeq: 0 };
+        const stored = taskStore?.getSession(runner, id) || null;
+        detail = { summary: makePlaceholderSummary(row, Boolean(drv?.isActive?.(id)), stored), turns: [], files: [], items: [], promptSeq: 0, omittedBefore: 0, lastSeq: 0 };
       }
     }
     if (!detail) return { isError: true, content: [{ type: 'text', text: `未找到会话：${runner}:${id}` }] };
-    detail.summary.runner = runner;
+    detail.summary = overlayTaskStoreSummary({ ...detail.summary, runner }, taskStore);
     detail.summary.panelTask = panel[runner].has(id);
     if (merged[runner].get(id)) detail.summary.title = merged[runner].get(id);
     return {
       content: [{ type: 'text', text: `${detail.items.length} 条` }],
-      structuredContent: { ...detail, control: controls?.state(runner, id, detail), generatedAtMs: Date.now() }
+      structuredContent: {
+        ...detail,
+        control: controls?.state(runner, id, detail),
+        audit: taskStore?.listAudit({ runner, sessionId: id, limit: 30 }) || [],
+        generatedAtMs: Date.now()
+      }
     };
   }
 
   if (name === 'app_get_item') {
-    const { runner, id } = resolveTarget(args?.id, args?.runner);
+    let target;
+    try { target = resolveTarget(args?.id, args?.runner); } catch (e) {
+      return { isError: true, content: [{ type: 'text', text: String(e.message || e) }] };
+    }
+    const { runner, id } = target;
     const { merged } = mergedDispatches();
     const item = merged[runner]?.has(id) ? runners[runner]?.item(id, Number(args?.seq)) : null;
     if (!item) return { isError: true, content: [{ type: 'text', text: '条目不存在' }] };
@@ -575,11 +716,15 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
   }
 
   if (name === 'app_preview_file') {
-    const { runner, id } = resolveTarget(args?.id, args?.runner);
+    let target;
+    try { target = resolveTarget(args?.id, args?.runner); } catch (e) {
+      return { isError: true, content: [{ type: 'text', text: String(e.message || e) }] };
+    }
+    const { runner, id } = target;
     const { merged } = mergedDispatches();
     const file = merged[runner]?.has(id) ? runners[runner]?.previewFile(id, args?.path, { replyLink: Boolean(args?.replyLink) }) : null;
     if (!file) return { isError: true, content: [{ type: 'text', text: '无法读取该文件' }] };
-    return { content: [{ type: 'text', text: file.path }], structuredContent: { file } };
+    return { content: [{ type: 'text', text: file.path || String(args?.path || '') }], structuredContent: { file } };
   }
 
   if (name === 'app_send_command') {
@@ -595,12 +740,18 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
 
   if (name === 'app_stop_task') {
     const { runner, id } = resolveTarget(args?.id, args?.runner);
-    const data = controls.stop(runner, id);
+    const data = await controls.stop(runner, id);
     return { content: [{ type: 'text', text: data.stopped ? '已发送中止信号' : '任务未在运行' }], structuredContent: data };
   }
 
   if (name === 'app_get_state') {
-    const settings = store.loadSettings();
+    const saved = store.loadSettings();
+    const settings = {
+      ...saved,
+      // FIX-03/07: 安全项以 env 为准，面板只读展示
+      permissionMode: effectiveSecurity.permissionMode,
+      syncGlobalProgress: effectiveSecurity.syncGlobalProgress
+    };
     const globalProgressSync = (typeof ctx.getGlobalProgressSync === 'function'
       ? ctx.getGlobalProgressSync()
       : ctx.globalProgressSync) || null;
@@ -608,6 +759,13 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: {
         settings,
+        security: {
+          permissionMode: effectiveSecurity.permissionMode,
+          allowedRoots: effectiveSecurity.allowedRoots,
+          syncGlobalProgress: effectiveSecurity.syncGlobalProgress,
+          envManaged: true
+        },
+        nodeEnv: ctx.nodeEnv || checkNodeEnvironment(),
         runners: detectRunners(env),
         defaultCwd,
         dataDir: store.dataDir,
@@ -620,31 +778,31 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
 
   if (name === 'app_list_models') {
     const runner = isValidRunner(args?.runner) ? args.runner : 'codex';
-    const data = await listRunnerModels(runner, env);
+    let data = null;
+    if (typeof runners?.[runner]?.listModels === 'function') {
+      try {
+        const res = await runners[runner].listModels(env);
+        if (res?.models?.length) data = res;
+      } catch { /* fallback */ }
+    }
+    if (!data) data = await listRunnerModels(runner, env);
     return { content: [{ type: 'text', text: `${data.models.length} 个模型` }], structuredContent: data };
   }
 
   if (name === 'app_save_settings') {
-    const settings = store.saveSettings(args?.settings || {});
-    const syncFn = typeof ctx.syncProgressFn === 'function'
-      ? ctx.syncProgressFn
-      : typeof ctx.syncGlobalProgressFn === 'function'
-        ? ctx.syncGlobalProgressFn
-        : typeof ctx.syncGlobalProgress === 'function'
-          ? ctx.syncGlobalProgress
-          : defaultSyncGlobalProgress;
-    let globalProgressSync;
-    try {
-      globalProgressSync = syncFn({ enabled: settings.syncGlobalProgress, env });
-    } catch (err) {
-      globalProgressSync = {
-        enabled: Boolean(settings.syncGlobalProgress),
-        updatedAt: new Date().toISOString(),
-        targets: {},
-        error: String(err?.message || err)
-      };
-    }
-    if (typeof ctx.setGlobalProgressSync === 'function') ctx.setGlobalProgressSync(globalProgressSync);
+    // FIX-03/07: 禁止经 MCP 工具覆写 env-only 安全关键项（permissionMode / syncGlobalProgress）
+    const incoming = { ...(args?.settings || {}) };
+    delete incoming.permissionMode;
+    delete incoming.syncGlobalProgress;
+    const saved = store.saveSettings(incoming);
+    const settings = {
+      ...saved,
+      permissionMode: effectiveSecurity.permissionMode,
+      syncGlobalProgress: effectiveSecurity.syncGlobalProgress
+    };
+    const globalProgressSync = (typeof ctx.getGlobalProgressSync === 'function'
+      ? ctx.getGlobalProgressSync()
+      : ctx.globalProgressSync) || null;
     return {
       content: [{ type: 'text', text: '设置已保存' }],
       structuredContent: { settings, globalProgressSync, generatedAtMs: Date.now() }
@@ -663,11 +821,17 @@ function parseCliArgs(argv) {
 }
 
 function startStdioServer() {
+  // FIX-15: stdout 守卫，防止意外 console.log 污染 JSON-RPC stdout
+  const writeStdout = process.stdout.write.bind(process.stdout);
+  console.log = (...a) => console.error(...a);
+  console.info = (...a) => console.error(...a);
+
   const { dataDir } = parseCliArgs(process.argv.slice(2));
   const ctx = createRuntime({ dataDir });
   let lastLang = resolveLang(ctx.store.loadSettings().language);
+  let logLevel = 'info';
 
-  const send = (obj) => { process.stdout.write(`${JSON.stringify(obj)}\n`); };
+  const send = (obj) => { writeStdout(`${JSON.stringify(obj)}\n`); };
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', async (line) => {
@@ -679,7 +843,9 @@ function startStdioServer() {
     const { id, method, params = {} } = msg;
     try {
       if (method === 'initialize') {
-        send({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion || '2024-11-05', capabilities: getServerCapabilities(), serverInfo: SERVER_INFO } });
+        const requested = String(params.protocolVersion || '');
+        const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : SUPPORTED_PROTOCOL_VERSIONS[0];
+        send({ jsonrpc: '2.0', id, result: { protocolVersion, capabilities: getServerCapabilities(), serverInfo: SERVER_INFO } });
       } else if (method === 'ping') {
         send({ jsonrpc: '2.0', id, result: {} });
       } else if (method === 'tools/list') {
@@ -687,6 +853,13 @@ function startStdioServer() {
         send({ jsonrpc: '2.0', id, result: { tools: getToolsList(lastLang) } });
       } else if (method === 'resources/list') {
         send({ jsonrpc: '2.0', id, result: { resources: getResourcesList() } });
+      } else if (method === 'resources/templates/list') {
+        send({ jsonrpc: '2.0', id, result: { resourceTemplates: [] } });
+      } else if (method === 'prompts/list') {
+        send({ jsonrpc: '2.0', id, result: { prompts: [] } });
+      } else if (method === 'logging/setLevel') {
+        logLevel = String(params.level || logLevel);
+        send({ jsonrpc: '2.0', id, result: {} });
       } else if (method === 'resources/read') {
         if (params.uri !== APP_RESOURCE_URI) {
           send({ jsonrpc: '2.0', id, error: { code: -32002, message: `未知资源：${params.uri}` } });

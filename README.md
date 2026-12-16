@@ -60,31 +60,37 @@
 
 ## 三个执行器的差别
 
-| 执行器 | 面板里能做的 | 本机依赖 |
-| --- | --- | --- |
-| Codex | 本轮补充、下一轮排队、`solo` / `parallel` / `review` 协作模式，查看子代理会话；不支持中途中止 | `codex` CLI 及其会话目录 |
-| OpenCode | 续轮、下一轮排队、中止运行中任务；可指定 Agent、模型，或使用独立 Git Worktree | `opencode` CLI 与会话数据库 |
-| Pi | 续轮、下一轮排队、中止运行中任务；可指定思考深度（off～max） | `pi` CLI 与会话日志 |
+| 执行器 | 控制通道 | 面板里能做的 | 本机依赖 |
+| --- | --- | --- | --- |
+| Codex | `codex app-server`（WebSocket over UDS） | 本轮补充（`steer`）、下一轮排队、`turn/interrupt` 官方中止、`solo`/`parallel`/`review` 协作模式、独立 Git Worktree、查看子代理会话 | `codex` CLI 及其会话目录 |
+| OpenCode | `opencode serve`（HTTP + Basic Auth + SSE `/api/event`，自动降级 CLI） | 续轮、下一轮排队、`/api/session/{id}/interrupt` 官方中止、权限网关应答、指定 Agent/模型、独立 Git Worktree | `opencode` CLI 与会话数据库（`opencode debug paths db`） |
+| Pi | `pi --mode rpc`（长驻 JSONL 通道） | 本轮补充（`steer`）、续轮、下一轮排队（`follow_up`）、`abort` 官方中止、思考深度（off～max）、独立 Git Worktree | `pi` CLI 与会话日志 |
 
-模型下拉在打开面板时读取本机配置：Codex 的 `config.toml` 与 `models.json`、`opencode models`、`pi --list-models`，每 60 秒内复用缓存。留空就沿用该执行器自己的默认模型，插件不写死模型名。执行器没装会在面板里标成「未检测到本机 CLI」，其余执行器照常可用。
+模型列表优先走各端官方通道（Codex `model/list`、OpenCode `/api/model`、Pi `get_available_models`），不支持或失败时自动降级读取本地配置/CLI 输出，60 秒内复用缓存。留空沿用该执行器默认模型，绝不写死模型名。执行器未安装会在面板标成「未检测到本机 CLI」，其余执行器照常可用。
 
-## 零外部依赖的进度与用量监控
+## 任务状态真源、过程管理与次级用量
 
-无需安装第三方进度软件，插件内置完整的三端进度与用量体系：
+插件以**任务派发、过程可观测、可中止、可审计**为第一优先级，上下文与用量为次级指标：
 
-- **三层自研进度上报**：同时支持原生计划/待办自动折算（Codex `update_plan`、OpenCode `todowrite`）、内置零依赖 MCP（`plugin/server/progress-mcp.mjs`，暴露 `report_progress` 工具，完整兼容 OpenCode 2.x 的 `execute` 嵌套调用），以及轻量文本进度标记（`[progress: 45% 阶段说明]`）。
-- **开箱即用的全局同步**：设置中默认开启「派发自动注入进度提示」与「全局同步进度上报」。启动或切换开关时，仅对本机已存在的 CLI 配置目录以受控注释块同步 `AGENTS.md`（并为 OpenCode 注册内置 `stack_agy_progress` MCP），让终端直跑的 CLI 任务也能实时显示进度条；关闭开关即精准移除，保留原有配置不变。
-- **统一口径的真实用量**：三端对齐总输入（含缓存）、累计 Token、缓存命中率、输出速率（`tok/s`）、轮次与步骤及费用；OpenCode 自动合并 `opencode.db` 内置 `models-dev` 目录与自定义 `opencode.json` 获取上下文窗口上限。
+- **单一真源与事件驱动**：所有派发与过程事件写入本地 `tasks.sqlite`（WAL 模式），状态由实时事件与回执驱动；历史日志仅用于回填且不得覆盖事件状态。未确认回执（`assumed`）落为 `uncertain`，等待事件对账升级。
+- **进程生命周期持久化**：子进程以 detached 进程组运行，PID/PGID 落库；MCP Server 重启后启动 `adopt` 对账，仍可中止存活任务，避免孤儿进程。
+- **三层自研进度上报**：支持原生计划/待办折算（Codex `update_plan`、OpenCode `todowrite`）、内置零依赖进度 MCP（`plugin/server/progress-mcp.mjs`）及文本进度标记（`[progress: 45% 阶段说明]`）。派发提示注入（`injectProgressHint`）与全局配置同步（`syncGlobalProgress`）**默认关闭**，零侵入。
+- **上下文与用量（次级优雅降级）**：优先取实时事件与官方 API（如 Pi `get_session_stats`），其次回填；任一指标缺失时稳定显示 `—`，绝不为了补指标触发全量日志解析或阻塞主链路。列表默认瘦身，面板按运行中 3s / 空闲 30s 自适应轮询。
 
 <a id="privacy"></a>
 
 ## 隐私与安全
 
-- **不联网**：插件本身没有上传通道，会话正文、代码和派单内容都留在本机。
-- **最小化本地读写**：会话时间线与用量均以只读方式解析 Codex `~/.codex/sessions`、OpenCode `~/.local/share/opencode/opencode.db`、Pi `~/.pi/agent` 及 Antigravity 对话记录；仅在开启「全局同步进度上报」时，向已存在的 CLI 配置目录写入受控进度注释块（及 OpenCode `opencode.json` 中的 `mcp.servers.stack_agy_progress`），关闭开关即可自动清理。
-- **展示前脱敏**：`Bearer` 令牌、`api_key` / `password` / `secret` 一类赋值、`sk-…` 与 GitHub 令牌在输出到面板或 MCP 结果前会被替换为 `[redacted]`。
-- **本地数据**：设置与派单记录写在 `${PLUGIN_DATA}`，未注入该变量时回退到 `~/.gemini/config/plugin-data/stack-agy-agent-board`；`settings.json` 与 `dispatch.sqlite` 权限为 `0600`，目录为 `0700`。删除这个目录即可重置。
-- **自动批准要先想清楚**：默认权限策略会让执行器在工作区里非交互地改文件、跑命令。不确定时在设置页切到「严格模式」，改用各 CLI 自己的确认流程。
+- **不联网 & 本地只读回填**：插件无任何上传通道；会话日志仅只读回填，不修改历史记录。
+- **环境变量只读安全策略（防模型降权）**：关键安全项仅从启动环境读取，无法通过 MCP 工具或面板修改：
+  - `STACK_AGY_PERMISSION_MODE`：权限档位，可选 `readonly`（只读，Pi 自动加 `--tools read,grep,find,ls`，Codex 走 `read-only` 沙箱）/ `workspace`（默认，工作区内经策略放行）/ `strict`（严格，拒绝自动批准，需人工确认）。
+  - `STACK_AGY_ALLOWED_ROOTS`：允许的工作区根目录白名单（冒号或逗号分隔，默认当前工作区）；强制 `realpath` 校验，拒绝 `/`、`$HOME`、`/Users`、`/home`、`/tmp` 作为白名单根。
+  - `STACK_AGY_SYNC_GLOBAL_PROGRESS`：是否同步全局 CLI `AGENTS.md` / `opencode.json`，默认 `0`（零改动）；设为 `1` 时启用，写前自动生成 `.stack-agy.bak` 备份。
+  - `STACK_AGY_STOP_CODEX_DAEMON`：退出时是否顺带停止 Codex app-server daemon，默认 `0`。
+- **统一审批网关与危险命令审计**：三端审批请求统一经安全网关评估，拦截 `rm -rf /`、`mkfs`、`dd ... of=/dev/`、`git push --force`、`curl|wget ... | sh`、`sudo`、写入 `~/.ssh`/`~/.aws`/`.env` 等高危操作；全部审批与拦截记录落 `tasks.sqlite` 的 `audit` 表并在面板详情页告警展示。
+- **全链路脱敏**：统一脱敏模块（`plugin/server/redact.mjs`）覆盖时间线、文件预览与任务描述，自动脱敏 Bearer/Basic 令牌、常见密钥赋值、API Key、JWT、私钥 PEM 及 URL 内嵌密码。
+- **三端通用隔离**：`dispatch_agent_task` 传入 `worktree: true` 时，三端均可运行在独立 `git worktree` 中，保持主仓库干净。
+- **本地数据与渲染说明**：`${PLUGIN_DATA}`（默认 `~/.gemini/config/plugin-data/stack-agy-agent-board`）目录权限 `0700`，`settings.json`、`dispatch.sqlite`、`tasks.sqlite` 权限 `0600`；`ui://` 交互面板仅在 Antigravity App 中渲染。
 
 <a id="quick-start"></a>
 

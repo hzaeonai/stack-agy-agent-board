@@ -7,6 +7,7 @@ import zlib from 'node:zlib';
 import { previewSessionFile, previewWorkspaceFile } from './file-preview.mjs';
 import { scanWorkspaceFiles } from './workspace-files.mjs';
 import { calcChecklistProgress, computeTokenMetrics, extractTextProgress } from './progress.mjs';
+import { redactText } from './redact.mjs';
 
 export const PREVIEW_CHARS = 600;
 export const FULL_CHARS = 200_000;
@@ -62,12 +63,9 @@ export function clip(text, max) {
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
-// 同时处理终端输出、JSON 参数和进度文案中常见的凭证形式。
+// 统一复用 redact.mjs 脱敏模块（FIX-06）。
 function displayText(value) {
-  return String(value ?? '')
-    .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [redacted]')
-    .replace(/(\b(?:[\w-]*[_-])?(?:password|passwd|api[_-]?key|access[_-]?token|auth[_-]?token|secret)["']?\s*[:=]\s*)("[^"\n]*"|'[^'\n]*'|[^\s,;}]+)/gi, '$1[redacted]')
-    .replace(/\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,})\b/g, '[redacted]');
+  return redactText(value);
 }
 
 function textOf(content) {

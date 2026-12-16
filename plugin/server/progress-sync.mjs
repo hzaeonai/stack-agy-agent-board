@@ -95,7 +95,18 @@ export function resolveProgressTargets({ env = process.env, targets = {} } = {})
   return out;
 }
 
+function backupOnce(file) {
+  try {
+    if (!fs.existsSync(file)) return;
+    const bak = `${file}.stack-agy.bak`;
+    if (!fs.existsSync(bak)) {
+      fs.copyFileSync(file, bak);
+    }
+  } catch { /* ignore backup error */ }
+}
+
 function atomicWrite(file, text, mode) {
+  backupOnce(file);
   const tmp = `${file}.tmp.${process.pid}`;
   try {
     fs.writeFileSync(tmp, text, { mode });

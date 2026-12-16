@@ -327,7 +327,8 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
   const running = detail?.summary.status === 'running' || detail?.control?.action === 'steer';
   // First dispatch can be accepted before its rollout is visible on disk.
   useInterval(() => void load(true), 1500, visible && !detail && Boolean(error));
-  useInterval(() => void load(false), running || detail?.summary.status === 'stale' ? pollMs : pollMs * 3, visible && pollMs > 0 && Boolean(detail));
+  // FIX-12: 运行中按 pollMs（默认 3s）轮询，无运行中时降频至 30s
+  useInterval(() => void load(false), running ? pollMs : Math.max(pollMs, 30000), visible && pollMs > 0 && Boolean(detail));
 
   const { groups, count } = useMemo(() => {
     const rows = new Map<number, TimelineItem[]>();
@@ -473,6 +474,16 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
       </div>
       {error && <div className="state danger">{t('loadFail', { e: error })}<button className="btn" onClick={() => void load(false)}>{t('retry')}</button></div>}
       {s.unsupported && <div className="state warning">{t('zstNote')}</div>}
+      {s.degradedReason && <div className="state warning">{s.degradedReason}</div>}
+      {s.stopReason && s.status !== 'running' && s.status !== 'completed' && (
+        <div className="state warning">停止原因：{s.stopReason}{s.error ? `（${s.error}）` : ''}</div>
+      )}
+      {(detail.audit || []).filter((a) => a.decision === 'decline' || a.decision === 'cancel').length > 0 && (
+        <div className="state warning" role="alert">
+          已拦截 {(detail.audit || []).filter((a) => a.decision === 'decline' || a.decision === 'cancel').length} 条越权/危险操作：
+          {(detail.audit || []).filter((a) => a.decision === 'decline' || a.decision === 'cancel').slice(0, 3).map((a) => `${a.target || a.action}（${a.reason || a.decision}）`).join('；')}
+        </div>
+      )}
       {tab === 'overview' && (
         <div className="tab-body overview-body">
           {s.status === 'stale' && <p className="scope-note warning">{t('pausedHint')}</p>}
@@ -710,10 +721,9 @@ function SettingsPage({ settings, runners, progressMcpPath, globalProgressSync, 
             <SlidersHorizontal size={17} aria-hidden="true" />
             <div className="settings-label">
               <h3>{t('permissionMode')}</h3>
-              <p>{t('permissionHelp')}</p>
+              <p>{t('permissionHelp')}（仅由环境变量 STACK_AGY_PERMISSION_MODE 控制：readonly / workspace / strict）</p>
             </div>
-            <Select label={t('permissionMode')} value={settings.permissionMode} onChange={v => onChange({ permissionMode: v as PermissionMode })}
-              options={[{ value: 'auto', label: t('permAuto') }, { value: 'strict', label: t('permStrict') }]} />
+            <span className="badge">{settings.permissionMode}</span>
           </div>
           <div className="settings-row">
             <Activity size={17} aria-hidden="true" />
@@ -730,7 +740,7 @@ function SettingsPage({ settings, runners, progressMcpPath, globalProgressSync, 
             <Globe size={17} aria-hidden="true" />
             <div className="settings-label">
               <h3>{t('syncGlobalProgress')}</h3>
-              <p>{t('syncGlobalProgressHelp')}</p>
+              <p>{t('syncGlobalProgressHelp')}（默认关闭，仅当 STACK_AGY_SYNC_GLOBAL_PROGRESS=1 时启用）</p>
               <div className="global-sync-status" role="status">
                 {GLOBAL_SYNC_RUNNERS.map((id, index) => {
                   const target = globalProgressSync?.targets?.[id];
@@ -743,10 +753,7 @@ function SettingsPage({ settings, runners, progressMcpPath, globalProgressSync, 
                 })}
               </div>
             </div>
-            <Toggle.Root className="switch" checked={settings.syncGlobalProgress}
-              onCheckedChange={v => onChange({ syncGlobalProgress: v })} aria-label={t('syncGlobalProgress')}>
-              <Toggle.Thumb />
-            </Toggle.Root>
+            <span className="badge">{settings.syncGlobalProgress ? 'ON (env)' : 'OFF (env)'}</span>
           </div>
           <div className="settings-row settings-mcp-row">
             <Terminal size={17} aria-hidden="true" />
@@ -846,7 +853,7 @@ export function UI({ app, initial }: Props) {
 
       } catch (e) {
         setError(errText(e));
-        setSettings({ version: 1, language: 'auto', days: 3, pollSec: 3, defaultRunner: 'codex', permissionMode: 'auto', injectProgressHint: true, syncGlobalProgress: true });
+        setSettings({ version: 2, language: 'auto', days: 3, pollSec: 3, defaultRunner: 'codex', permissionMode: 'workspace', injectProgressHint: false, syncGlobalProgress: false });
       }
     })();
   }, [app]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -883,7 +890,8 @@ export function UI({ app, initial }: Props) {
     return () => window.clearTimeout(h);
   }, [settings, loadList, query]);
 
-  useInterval(() => void loadList(true), Math.max(pollMs, 2000) * (sessions?.some((s) => s.status === 'running') ? 1 : 3), visible && pollMs > 0 && Boolean(settings));
+  // FIX-12: 有 running 任务时按 pollMs（默认 3s），无 running 时降至 30s
+  useInterval(() => void loadList(true), sessions?.some((s) => s.status === 'running') ? Math.max(pollMs, 2000) : Math.max(pollMs, 30000), visible && pollMs > 0 && Boolean(settings));
 
   const rows = sessions?.filter(s => status === 'all' || s.status === status) ?? [];
   const chosen = linked || narrow ? selected : (rows.some(row => makeKey(row) === selected) ? selected : (rows[0] ? makeKey(rows[0]) : ''));

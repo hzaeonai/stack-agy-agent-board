@@ -2,12 +2,12 @@ import transport from '../vendor/websocket.cjs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createSessionRepo, taskTitle } from '../codex-sessions.mjs';
-import { RUNNER_META, resolveBinary } from './registry.mjs';
+import { RUNNER_META, parseCodexModelsFromConfig, resolveBinary } from './registry.mjs';
 
 const { WebSocket } = transport;
 const run = promisify(execFile);
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const clientInfo = { name: 'stack_agy_agent_board', title: '代理任务', version: '0.1.0' };
+const clientInfo = { name: 'stack_agy_agent_board', title: '代理任务', version: '0.2.0' };
 
 const TEAM_MODES = {
   solo: '',
@@ -15,9 +15,41 @@ const TEAM_MODES = {
   review: '请主智能体完成任务后，派一名子智能体独立验收，等待实际回报，再汇总验证结论与遗留问题。'
 };
 
-export function createCodexClient({ onEvent = () => {}, getPermissionMode = () => 'auto', command } = {}) {
+function mapCodexApproval(method, params, onApprovalRequest, getPermissionMode) {
+  const mode = getPermissionMode();
+  const threadId = params?.threadId || params?.thread_id || '';
+  const turnId = params?.turnId || params?.turn_id || '';
+  const command = Array.isArray(params?.command)
+    ? params.command.join(' ')
+    : String(params?.command || params?.parsedCmd || '');
+  const filePath = String(params?.filePath || params?.path || params?.grantRoot || '');
+  const isPatch = /Patch|FileChange/i.test(method);
+  const action = isPatch ? 'file_write' : (method === 'item/permissions/requestApproval' ? 'permissions' : 'command');
+
+  const verdict = typeof onApprovalRequest === 'function'
+    ? onApprovalRequest({ runner: 'codex', sessionId: threadId, turnId, action, command, filePath, cwd: params?.cwd || '' })
+    : { decision: mode === 'workspace' ? 'accept' : 'decline', reason: 'default' };
+
+  if (method === 'item/permissions/requestApproval') {
+    return verdict.decision === 'accept'
+      ? { permissions: params?.permissions || {}, scope: 'turn' }
+      : { permissions: {} };
+  }
+  const decision = ['accept', 'decline', 'cancel'].includes(verdict.decision) ? verdict.decision : 'decline';
+  return { decision };
+}
+
+export function createCodexClient({
+  onEvent = () => {},
+  getPermissionMode = () => 'workspace',
+  onApprovalRequest = null,
+  stopDaemonOnClose = false,
+  command
+} = {}) {
   const bin = command || resolveBinary('codex', 'STACK_AGY_CODEX_BIN').command;
   let proxy, ready, serial = 0;
+  let connected = false;
+  let lastError = '';
   const pending = new Map();
 
   function request(method, params) {
@@ -40,8 +72,10 @@ export function createCodexClient({ onEvent = () => {}, getPermissionMode = () =
     if (!info) throw new Error('本机 Codex 未返回执行器地址，请更新 Codex CLI。');
     const proc = new WebSocket('ws+unix://' + info.socketPath + ':/', { handshakeTimeout: 7000 });
     proxy = proc;
-    const disconnect = () => {
+    const disconnect = (err) => {
       if (proxy !== proc) return;
+      connected = false;
+      if (err) lastError = String(err.message || err);
       ready = null;
       proxy = null;
       for (const { reject, timer } of pending.values()) {
@@ -51,17 +85,14 @@ export function createCodexClient({ onEvent = () => {}, getPermissionMode = () =
       pending.clear();
     };
     proc.on('error', disconnect);
-    proc.on('close', disconnect);
+    proc.on('close', () => disconnect());
     proc.on('message', (line) => {
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
       if (msg.method && msg.id != null) {
-        const autoApprove = getPermissionMode() === 'auto';
-        let result;
-        if (msg.method === 'item/permissions/requestApproval') {
-          result = autoApprove ? { permissions: msg.params?.permissions || {}, scope: 'turn' } : { permissions: {} };
-        } else if (/requestApproval$/.test(msg.method)) {
-          result = { decision: autoApprove ? 'accept' : 'decline' };
+        let result = null;
+        if (msg.method === 'item/permissions/requestApproval' || /Approval$/i.test(msg.method)) {
+          result = mapCodexApproval(msg.method, msg.params || {}, onApprovalRequest, getPermissionMode);
         }
         proc.send(JSON.stringify(result ? { id: msg.id, result } : {
           id: msg.id, error: { code: -32601, message: 'Unsupported interactive request' }
@@ -72,22 +103,38 @@ export function createCodexClient({ onEvent = () => {}, getPermissionMode = () =
         const entry = pending.get(msg.id);
         pending.delete(msg.id);
         clearTimeout(entry.timer);
-        if (msg.error) entry.reject(new Error(String(msg.error.message || 'Codex 拒绝请求')));
-        else entry.resolve(msg.result);
+        if (msg.error) {
+          const err = new Error(String(msg.error.message || 'Codex 拒绝请求'));
+          err.code = msg.error.code;
+          entry.reject(err);
+        } else {
+          entry.resolve(msg.result);
+        }
       }
     });
     await new Promise((resolve, reject) => { proc.once('open', resolve); proc.once('error', reject); });
     await request('initialize', { clientInfo });
     proc.send(JSON.stringify({ method: 'initialized' }));
+    connected = true;
+    lastError = '';
   }
 
   return {
+    get status() {
+      return { connected, lastError };
+    },
     async call(method, params) {
-      if (!ready) ready = connect().catch((e) => { proxy?.terminate(); ready = null; throw e; });
+      if (!ready) ready = connect().catch((e) => { proxy?.terminate(); ready = null; connected = false; lastError = String(e.message || e); throw e; });
       await ready;
       return request(method, params);
     },
-    close() { proxy?.terminate(); }
+    close() {
+      connected = false;
+      proxy?.terminate();
+      if (stopDaemonOnClose) {
+        run(bin, ['app-server', 'daemon', 'stop'], { timeout: 5000 }).catch(() => {});
+      }
+    }
   };
 }
 
@@ -96,16 +143,27 @@ function tagSummary(summary) {
   return { ...summary, runner: 'codex' };
 }
 
-export function createCodexRunner({ codexHome, onEvent, getPermissionMode = () => 'auto', client } = {}) {
+export function createCodexRunner({
+  codexHome,
+  onEvent,
+  getPermissionMode = () => 'workspace',
+  onApprovalRequest = null,
+  stopDaemonOnClose = false,
+  client
+} = {}) {
   const repo = createSessionRepo({ codexHome });
-  const rpc = client || createCodexClient({ onEvent, getPermissionMode });
+  const rpc = client || createCodexClient({ onEvent, getPermissionMode, onApprovalRequest, stopDaemonOnClose });
+  const capabilities = { ...RUNNER_META.codex.capabilities };
+  const activeTurns = new Map();
 
   return {
     id: 'codex',
     label: RUNNER_META.codex.label,
-    capabilities: RUNNER_META.codex.capabilities,
+    capabilities,
     get dataSource() { return repo.sessionsDir; },
+    get connectionStatus() { return rpc.status || { connected: false, lastError: '' }; },
     exists() { return repo.exists(); },
+    isActive(id) { return activeTurns.has(String(id || '').toLowerCase()); },
     list({ days, dispatches, query, limit } = {}) {
       if (!repo.exists()) return [];
       const rows = repo.list({ days, source: 'exec', dispatches, query, limit });
@@ -128,15 +186,31 @@ export function createCodexRunner({ codexHome, onEvent, getPermissionMode = () =
     validateId(id) {
       return uuid.test(String(id || ''));
     },
+    async listModels(env = process.env) {
+      try {
+        const res = await rpc.call('model/list', {});
+        const items = Array.isArray(res?.data) ? res.data : (Array.isArray(res?.models) ? res.models : []);
+        const models = items.map((m) => (typeof m === 'string' ? m : (m?.id || m?.slug || m?.model || ''))).filter(Boolean);
+        const def = items.find((m) => m?.isDefault)?.id || models[0] || '';
+        if (models.length) return { runner: 'codex', defaultModel: def, models: [...new Set(models)] };
+      } catch (e) {
+        if (e?.code !== -32601) { /* fallback to config.toml */ }
+      }
+      const home = codexHome || String(env.CODEX_HOME || '').trim() || repo.codexHome;
+      return { runner: 'codex', ...parseCodexModelsFromConfig(home) };
+    },
     async startThread({ cwd, mode = 'solo', text, key, options = {} }) {
-      const autoApprove = getPermissionMode() === 'auto';
+      const perm = getPermissionMode();
       const model = typeof options.model === 'string' && options.model.trim() ? options.model.trim() : '';
+      const sandbox = perm === 'readonly' ? 'read-only' : 'workspace-write';
+      const approvalPolicy = perm === 'workspace' ? 'on-request' : 'on-request';
       const startParams = {
         cwd,
         threadSource: 'antigravity-board',
         ephemeral: false,
-        ...(model ? { model } : {}),
-        ...(autoApprove ? { sandbox: 'workspace-write', approvalPolicy: 'never' } : {})
+        sandbox,
+        approvalPolicy,
+        ...(model ? { model } : {})
       };
       const { thread } = await rpc.call('thread/start', startParams);
       if (!uuid.test(thread?.id)) throw new Error('Codex 未返回有效的会话 ID。');
@@ -149,7 +223,8 @@ export function createCodexRunner({ codexHome, onEvent, getPermissionMode = () =
       });
       const turn = result.turn?.id || result.turnId;
       if (!turn) throw Object.assign(new Error('Codex 未确认本轮 ID，请核对执行日志。'), { uncertain: true, threadId: thread.id });
-      return { id: thread.id, turn, title: taskTitle(text) };
+      activeTurns.set(thread.id.toLowerCase(), turn);
+      return { id: thread.id, turn, pid: null, receipt: 'confirmed', title: taskTitle(text) };
     },
     async continueThread({ id, cwd, previous, action, mode = 'solo', text, key, options = {} }) {
       if (action !== 'steer') {
@@ -167,12 +242,26 @@ export function createCodexRunner({ codexHome, onEvent, getPermissionMode = () =
         : await rpc.call('turn/start', params);
       const turn = result.turn?.id || result.turnId;
       if (!turn) throw Object.assign(new Error('Codex 未确认本轮 ID，请核对执行日志。'), { uncertain: true });
-      return { id, turn };
+      activeTurns.set(String(id).toLowerCase(), turn);
+      return { id, turn, pid: null, receipt: 'confirmed' };
     },
-    stop() {
-      return false;
+    async stop(id, { turnId = '' } = {}) {
+      const key = String(id || '').toLowerCase();
+      const targetTurn = turnId || activeTurns.get(key) || '';
+      if (!targetTurn) return false;
+      try {
+        await rpc.call('turn/interrupt', { threadId: id, turnId: targetTurn });
+        activeTurns.delete(key);
+        return true;
+      } catch (e) {
+        if (e?.code === -32601) {
+          capabilities.stop = false;
+        }
+        return false;
+      }
     },
     close() {
+      activeTurns.clear();
       rpc.close?.();
     }
   };
