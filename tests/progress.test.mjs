@@ -27,9 +27,8 @@ import {
   PROGRESS_BLOCK_END,
   PROGRESS_BLOCK_START,
   PROGRESS_MCP_SERVER_NAME,
-  removeProgressBlock,
-  syncGlobalProgress,
-  upsertProgressBlock
+  cleanupLegacyGlobalProgress,
+  removeProgressBlock
 } from '../plugin/server/progress-sync.mjs';
 
 function isolatedEnv(tmp) {
@@ -551,11 +550,11 @@ test('派发时仅向 runner 注入提示词，命令草稿与任务标题保留
     async startThread(params) {
       calls.push({ kind: 'start', params });
       // 故意返回带提示词截断的 title，验证 tasks.title 不使用被污染的标题
-      return { id: threadId, turn: 't1', pid: 999, title: params.text.slice(0, 20) };
+      return { id: threadId, turn: 't1', pid: 999999, title: params.text.slice(0, 20) };
     },
     async continueThread(params) {
       calls.push({ kind: 'continue', params });
-      return { id: params.id, turn: 't2', pid: 1000 };
+      return { id: params.id, turn: 't2', pid: 999998 };
     },
     stop: () => false,
     close: () => {}
@@ -633,42 +632,34 @@ test('app_get_state 返回内置 progress-mcp.mjs 的绝对路径', async () => 
     assert.ok(path.isAbsolute(mcpPath));
     assert.ok(mcpPath.endsWith('progress-mcp.mjs'));
     assert.ok(fs.existsSync(mcpPath));
-    assert.ok('globalProgressSync' in res.structuredContent);
+    assert.ok('legacyProgressCleanup' in res.structuredContent);
   } finally {
     ctx.controls.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('progress-sync: upsertProgressBlock 幂等，removeProgressBlock 精准保留用户原文', () => {
+const BLOCK = `${PROGRESS_BLOCK_START}\n- 旧进度规则\n${PROGRESS_BLOCK_END}`;
+
+test('removeProgressBlock 精准移除受控块并保留用户原文', () => {
   const original = '# 用户规则\n\n- 保留这条规则\n';
-  const once = upsertProgressBlock(original);
-  assert.ok(once.startsWith(original));
-  assert.ok(once.includes(PROGRESS_BLOCK_START));
-  assert.ok(once.includes(PROGRESS_BLOCK_END));
-  assert.ok(once.includes('[progress: 百分比% 简短阶段说明]'));
-
-  const twice = upsertProgressBlock(once);
-  assert.equal(twice, once);
-  assert.equal(twice.split(PROGRESS_BLOCK_START).length - 1, 1);
-  assert.equal(twice.split(PROGRESS_BLOCK_END).length - 1, 1);
-
-  // 已存在受控块时原地替换为最新内容，不重复追加
-  const stale = once.replace('任务进度回报', '旧内容');
-  const refreshed = upsertProgressBlock(stale);
-  assert.equal(refreshed, once);
-  assert.equal(refreshed.split(PROGRESS_BLOCK_START).length - 1, 1);
-
-  assert.equal(removeProgressBlock(once), original);
+  const withBlock = `${original}${BLOCK}\n`;
+  assert.equal(removeProgressBlock(withBlock), original);
   assert.equal(removeProgressBlock(original), original);
 
-  const emptyAdded = upsertProgressBlock('');
-  assert.ok(emptyAdded.startsWith(PROGRESS_BLOCK_START));
-  assert.equal(removeProgressBlock(emptyAdded), '');
+  // 已不存在受控块时不改动
+  assert.equal(removeProgressBlock('没有任何进度块'), '没有任何进度块');
+
+  // 中间位置的受控块：去掉块及多余空行
+  const mid = `# 标题\n\n${BLOCK}\n\n- 保留我\n`;
+  assert.equal(removeProgressBlock(mid), '# 标题\n\n- 保留我\n');
+
+  // 仅包含受控块时清理为空
+  assert.equal(removeProgressBlock(`${BLOCK}\n`), '');
 });
 
-test('syncGlobalProgress 仅同步已存在的 CLI 目录并支持关闭时精准移除', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-global-sync-'));
+test('cleanupLegacyGlobalProgress 清理旧版全局进度块与 MCP 注册且保留用户其他配置', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-global-cleanup-'));
   try {
     const env = isolatedEnv(tmp);
     const ocDir = path.join(env.XDG_CONFIG_HOME, 'opencode');
@@ -676,177 +667,168 @@ test('syncGlobalProgress 仅同步已存在的 CLI 目录并支持关闭时精�
     const piDir = env.PI_CODING_AGENT_DIR;
     fs.mkdirSync(ocDir, { recursive: true });
     fs.mkdirSync(codexDir, { recursive: true });
+    fs.mkdirSync(piDir, { recursive: true });
     const ocFile = path.join(ocDir, 'AGENTS.md');
     const codexFile = path.join(codexDir, 'AGENTS.md');
+    const piFile = path.join(piDir, 'AGENTS.md');
     const ocUser = '# OpenCode 全局规则\n\n- 保留我\n';
     const codexUser = '# Codex 全局规则\n';
-    fs.writeFileSync(ocFile, ocUser, 'utf8');
-    fs.writeFileSync(codexFile, codexUser, 'utf8');
-
-    const on = syncGlobalProgress({ enabled: true, env });
-    assert.equal(on.enabled, true);
-    assert.ok(Date.parse(on.updatedAt) > 0);
-    assert.equal(on.targets.opencode.status, 'synced');
-    assert.equal(on.targets.codex.status, 'synced');
-    assert.equal(on.targets.pi.status, 'skipped');
-    assert.equal(fs.existsSync(piDir), false);
-    assert.equal(fs.readFileSync(ocFile, 'utf8'), upsertProgressBlock(ocUser));
-    assert.equal(fs.readFileSync(codexFile, 'utf8'), upsertProgressBlock(codexUser));
-
-    const again = syncGlobalProgress({ enabled: true, env });
-    assert.equal(again.targets.opencode.status, 'synced');
-    assert.equal(fs.readFileSync(ocFile, 'utf8').split(PROGRESS_BLOCK_START).length - 1, 1);
-    assert.equal(fs.readFileSync(codexFile, 'utf8').split(PROGRESS_BLOCK_START).length - 1, 1);
-
-    const off = syncGlobalProgress({ enabled: false, env });
-    assert.equal(off.enabled, false);
-    assert.equal(off.targets.opencode.status, 'removed');
-    assert.equal(off.targets.codex.status, 'removed');
-    assert.equal(off.targets.pi.status, 'skipped');
-    assert.equal(fs.readFileSync(ocFile, 'utf8'), ocUser);
-    assert.equal(fs.readFileSync(codexFile, 'utf8'), codexUser);
-
-    const offAgain = syncGlobalProgress({ enabled: false, env });
-    assert.equal(offAgain.targets.opencode.status, 'clean');
-    assert.equal(offAgain.targets.codex.status, 'clean');
-
-    // targets 覆盖：不存在的父目录仍跳过，已存在目录写入受控块
-    const customDir = path.join(tmp, 'custom-cli');
-    fs.mkdirSync(customDir, { recursive: true });
-    const customFile = path.join(customDir, 'AGENTS.md');
-    const custom = syncGlobalProgress({
-      enabled: true,
-      env,
-      targets: { opencode: customFile, codex: path.join(tmp, 'missing-cli', 'AGENTS.md') }
-    });
-    assert.equal(custom.targets.opencode.status, 'synced');
-    assert.equal(custom.targets.codex.status, 'skipped');
-    assert.equal(custom.targets.pi.status, 'skipped');
-    assert.ok(fs.readFileSync(customFile, 'utf8').includes(PROGRESS_BLOCK_START));
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('syncGlobalProgress 自动写入并清理 opencode.json 的 mcp.servers.stack_agy_progress', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-oc-mcp-sync-'));
-  try {
-    const env = isolatedEnv(tmp);
-    const ocDir = path.join(env.XDG_CONFIG_HOME, 'opencode');
-    fs.mkdirSync(ocDir, { recursive: true });
-    fs.writeFileSync(path.join(ocDir, 'AGENTS.md'), '# OpenCode 规则\n', 'utf8');
+    const piUser = '# Pi 全局规则\n';
+    fs.writeFileSync(ocFile, `${ocUser}${BLOCK}\n`, 'utf8');
+    fs.writeFileSync(codexFile, `${codexUser}${BLOCK}\n`, 'utf8');
+    fs.writeFileSync(piFile, `${BLOCK}\n${piUser}`, 'utf8');
     const cfgFile = path.join(ocDir, 'opencode.json');
     fs.writeFileSync(cfgFile, JSON.stringify({
       theme: 'dark',
-      mcp: { servers: { other: { type: 'local', command: ['node', 'other.mjs'] } } }
+      mcp: {
+        servers: {
+          other: { type: 'local', command: ['node', 'other.mjs'] },
+          [PROGRESS_MCP_SERVER_NAME]: { type: 'local', command: ['node', 'progress-mcp.mjs'] }
+        }
+      }
     }, null, 2) + '\n', 'utf8');
-    const customMcpPath = path.join(tmp, 'custom-progress-mcp.mjs');
 
-    const on = syncGlobalProgress({ enabled: true, env, progressMcpPath: customMcpPath });
-    assert.equal(on.targets.opencode.status, 'synced');
-    const onCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
-    assert.equal(onCfg.theme, 'dark');
-    assert.deepEqual(onCfg.mcp.servers.other, { type: 'local', command: ['node', 'other.mjs'] });
-    assert.deepEqual(onCfg.mcp.servers[PROGRESS_MCP_SERVER_NAME], {
-      type: 'local',
-      command: ['node', customMcpPath]
-    });
+    const first = cleanupLegacyGlobalProgress({ env });
+    assert.ok(Date.parse(first.cleanedAt) > 0);
+    assert.equal(first.targets.opencode.status, 'removed');
+    assert.equal(first.targets.codex.status, 'removed');
+    assert.equal(first.targets.pi.status, 'removed');
+    assert.equal(first.targets.opencodeMcp.status, 'removed');
+    assert.equal(fs.readFileSync(ocFile, 'utf8'), ocUser);
+    assert.equal(fs.readFileSync(codexFile, 'utf8'), codexUser);
+    assert.equal(fs.readFileSync(piFile, 'utf8'), piUser);
+    const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+    assert.equal(cfg.theme, 'dark');
+    assert.equal(PROGRESS_MCP_SERVER_NAME in cfg.mcp.servers, false);
+    assert.deepEqual(cfg.mcp.servers.other, { type: 'local', command: ['node', 'other.mjs'] });
+    // 清理前已备份原始文件
+    assert.ok(fs.existsSync(`${ocFile}.stack-agy.bak`));
+    assert.ok(fs.existsSync(`${cfgFile}.stack-agy.bak`));
 
-    // 幂等重复开启
-    syncGlobalProgress({ enabled: true, env, progressMcpPath: customMcpPath });
-    const onAgain = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
-    assert.equal(onAgain.mcp.servers[PROGRESS_MCP_SERVER_NAME].command[1], customMcpPath);
+    // 幂等：再次清理不产生改动
+    const second = cleanupLegacyGlobalProgress({ env });
+    assert.equal(second.targets.opencode.status, 'clean');
+    assert.equal(second.targets.codex.status, 'clean');
+    assert.equal(second.targets.pi.status, 'clean');
+    assert.equal(second.targets.opencodeMcp.status, 'clean');
 
-    const off = syncGlobalProgress({ enabled: false, env });
-    assert.equal(off.targets.opencode.status, 'removed');
-    const offCfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
-    assert.equal(offCfg.theme, 'dark');
-    assert.equal('stack_agy_progress' in offCfg.mcp.servers, false);
-    assert.deepEqual(offCfg.mcp.servers.other, { type: 'local', command: ['node', 'other.mjs'] });
-
-    // 只有受控条目时，关闭后清理空的 mcp/servers 层级
+    // 只有受控 MCP 条目时，清理后不留下空 mcp/servers 层级
     const soloDir = path.join(tmp, 'solo-opencode');
     fs.mkdirSync(soloDir, { recursive: true });
     const soloAgents = path.join(soloDir, 'AGENTS.md');
-    fs.writeFileSync(soloAgents, '# solo\n', 'utf8');
+    fs.writeFileSync(soloAgents, `${BLOCK}\n`, 'utf8');
     const soloCfg = path.join(soloDir, 'opencode.json');
-    fs.writeFileSync(soloCfg, JSON.stringify({ theme: 'light' }, null, 2) + '\n', 'utf8');
-    syncGlobalProgress({ enabled: true, env, targets: { opencode: soloAgents }, progressMcpPath: customMcpPath });
-    assert.ok(JSON.parse(fs.readFileSync(soloCfg, 'utf8')).mcp.servers[PROGRESS_MCP_SERVER_NAME]);
-    syncGlobalProgress({ enabled: false, env, targets: { opencode: soloAgents } });
+    fs.writeFileSync(soloCfg, JSON.stringify({
+      theme: 'light',
+      mcp: { servers: { [PROGRESS_MCP_SERVER_NAME]: { type: 'local', command: ['node', 'progress-mcp.mjs'] } } }
+    }, null, 2) + '\n', 'utf8');
+    const solo = cleanupLegacyGlobalProgress({ env, targets: { opencode: soloAgents } });
+    assert.equal(solo.targets.opencode.status, 'removed');
+    assert.equal(solo.targets.opencodeMcp.status, 'removed');
+    assert.equal(fs.readFileSync(soloAgents, 'utf8'), '');
     assert.deepEqual(JSON.parse(fs.readFileSync(soloCfg, 'utf8')), { theme: 'light' });
+
+    // 不存在的目录直接跳过
+    const missing = cleanupLegacyGlobalProgress({
+      env,
+      targets: {
+        opencode: path.join(tmp, 'missing-opencode', 'AGENTS.md'),
+        codex: path.join(tmp, 'missing-codex', 'AGENTS.md'),
+        pi: path.join(tmp, 'missing-pi', 'AGENTS.md')
+      }
+    });
+    assert.equal(missing.targets.opencode.status, 'skipped');
+    assert.equal(missing.targets.codex.status, 'skipped');
+    assert.equal(missing.targets.pi.status, 'skipped');
+    assert.equal(missing.targets.opencodeMcp.status, 'skipped');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('store 的 syncGlobalProgress 默认关闭并持久化布尔值（FIX-07）', () => {
-  assert.equal(DEFAULT_SETTINGS.syncGlobalProgress, false);
-  assert.equal(sanitizeSettings({}).syncGlobalProgress, false);
-  assert.equal(sanitizeSettings({ syncGlobalProgress: false }).syncGlobalProgress, false);
-  assert.equal(sanitizeSettings({ syncGlobalProgress: true }).syncGlobalProgress, true);
-  assert.equal(sanitizeSettings({ syncGlobalProgress: 'true' }).syncGlobalProgress, false);
-
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-sync-settings-'));
-  try {
-    const store = createStore(tmp);
-    assert.equal(store.loadSettings().syncGlobalProgress, false);
-    const on = store.saveSettings({ syncGlobalProgress: true });
-    assert.equal(on.syncGlobalProgress, true);
-    assert.equal(createStore(tmp).loadSettings().syncGlobalProgress, true);
-    const off = store.saveSettings({ syncGlobalProgress: false });
-    assert.equal(off.syncGlobalProgress, false);
-    assert.equal(createStore(tmp).loadSettings().syncGlobalProgress, false);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('createRuntime 默认零改动全局配置，仅在 STACK_AGY_SYNC_GLOBAL_PROGRESS=1 时同步且不可被 MCP 工具覆写（FIX-07）', async () => {
+test('createRuntime 启动时清理遗留全局进度配置，且 STACK_AGY_SYNC_GLOBAL_PROGRESS=1 也不再写入（仅派单生效）', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-sync-runtime-'));
   try {
-    const env = isolatedEnv(tmp);
+    const env = {
+      ...isolatedEnv(tmp),
+      STACK_AGY_SYNC_GLOBAL_PROGRESS: '1'
+    };
     const ocDir = path.join(env.XDG_CONFIG_HOME, 'opencode');
     const codexDir = env.CODEX_HOME;
+    const piDir = env.PI_CODING_AGENT_DIR;
     fs.mkdirSync(ocDir, { recursive: true });
     fs.mkdirSync(codexDir, { recursive: true });
+    fs.mkdirSync(piDir, { recursive: true });
     const ocFile = path.join(ocDir, 'AGENTS.md');
     const codexFile = path.join(codexDir, 'AGENTS.md');
+    const piFile = path.join(piDir, 'AGENTS.md');
     const ocUser = '# 已有 OpenCode 规则\n';
-    fs.writeFileSync(ocFile, ocUser, 'utf8');
+    const codexUser = '# 已有 Codex 规则\n';
+    const piUser = '# 已有 Pi 规则\n';
+    fs.writeFileSync(ocFile, `${ocUser}${BLOCK}\n`, 'utf8');
+    fs.writeFileSync(codexFile, `${codexUser}${BLOCK}\n`, 'utf8');
+    fs.writeFileSync(piFile, `${piUser}${BLOCK}\n`, 'utf8');
+    const cfgFile = path.join(ocDir, 'opencode.json');
+    fs.writeFileSync(cfgFile, JSON.stringify({
+      theme: 'dark',
+      mcp: {
+        servers: {
+          other: { type: 'local', command: ['node', 'other.mjs'] },
+          [PROGRESS_MCP_SERVER_NAME]: { type: 'local', command: ['node', 'progress-mcp.mjs'] }
+        }
+      }
+    }, null, 2) + '\n', 'utf8');
 
-    // 默认关闭：不改动用户全局配置文件
-    const ctxOff = createRuntime({ dataDir: path.join(tmp, 'data-off'), defaultCwd: tmp, env });
+    const ctx = createRuntime({ dataDir: path.join(tmp, 'data'), defaultCwd: tmp, env, cleanupLegacyProgress: true });
     try {
-      assert.equal(ctxOff.globalProgressSync, null);
+      assert.equal(ctx.legacyProgressCleanup?.targets?.opencode?.status, 'removed');
+      assert.equal(ctx.legacyProgressCleanup?.targets?.codex?.status, 'removed');
+      assert.equal(ctx.legacyProgressCleanup?.targets?.pi?.status, 'removed');
+      assert.equal(ctx.legacyProgressCleanup?.targets?.opencodeMcp?.status, 'removed');
       assert.equal(fs.readFileSync(ocFile, 'utf8'), ocUser);
-      assert.equal(fs.existsSync(codexFile), false);
-      const savedAttempt = await handleToolCall('app_save_settings', { settings: { syncGlobalProgress: true } }, ctxOff);
-      assert.equal(savedAttempt.structuredContent.settings.syncGlobalProgress, false);
+      assert.equal(fs.readFileSync(codexFile, 'utf8'), codexUser);
+      assert.equal(fs.readFileSync(piFile, 'utf8'), piUser);
+      const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+      assert.equal(cfg.theme, 'dark');
+      assert.equal(PROGRESS_MCP_SERVER_NAME in cfg.mcp.servers, false);
+      assert.deepEqual(cfg.mcp.servers.other, { type: 'local', command: ['node', 'other.mjs'] });
+
+      const state = await handleToolCall('app_get_state', {}, ctx);
+      assert.equal('syncGlobalProgress' in state.structuredContent.settings, false);
+      assert.equal('globalProgressSync' in state.structuredContent, false);
+      const savedAttempt = await handleToolCall('app_save_settings', { settings: { syncGlobalProgress: true } }, ctx);
+      assert.equal('syncGlobalProgress' in savedAttempt.structuredContent.settings, false);
+      // 即使用户再次保存设置，也不会写回任何全局进度规则
+      assert.equal(fs.readFileSync(ocFile, 'utf8'), ocUser);
+      assert.equal(PROGRESS_MCP_SERVER_NAME in JSON.parse(fs.readFileSync(cfgFile, 'utf8')).mcp.servers, false);
     } finally {
-      ctxOff.controls.close();
+      ctx.controls.close();
     }
 
-    // 显式开启 env：启动自动同步并生成备份
-    const ctxOn = createRuntime({
-      dataDir: path.join(tmp, 'data-on'),
-      defaultCwd: tmp,
-      env: { ...env, STACK_AGY_SYNC_GLOBAL_PROGRESS: '1' }
-    });
+    // 干净环境：不创建新文件、不写入任何受控块
+    const cleanTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-sync-clean-'));
     try {
-      assert.equal(ctxOn.globalProgressSync?.enabled, true);
-      assert.equal(ctxOn.globalProgressSync?.targets.opencode.status, 'synced');
-      assert.equal(ctxOn.globalProgressSync?.targets.codex.status, 'synced');
-      assert.equal(ctxOn.globalProgressSync?.targets.pi.status, 'skipped');
-      assert.ok(fs.readFileSync(ocFile, 'utf8').includes(PROGRESS_BLOCK_START));
-      assert.ok(fs.existsSync(`${ocFile}.stack-agy.bak`));
-      assert.ok(fs.readFileSync(codexFile, 'utf8').includes(PROGRESS_BLOCK_START));
-
-      const state = await handleToolCall('app_get_state', {}, ctxOn);
-      assert.equal(state.structuredContent.settings.syncGlobalProgress, true);
-      assert.equal(state.structuredContent.security.envManaged, true);
+      const cleanEnv = {
+        ...isolatedEnv(cleanTmp),
+        STACK_AGY_SYNC_GLOBAL_PROGRESS: '1'
+      };
+      const cleanOcDir = path.join(cleanEnv.XDG_CONFIG_HOME, 'opencode');
+      fs.mkdirSync(cleanOcDir, { recursive: true });
+      const cleanOcFile = path.join(cleanOcDir, 'AGENTS.md');
+      fs.writeFileSync(cleanOcFile, '# 干净规则\n', 'utf8');
+      const cleanCtx = createRuntime({ dataDir: path.join(cleanTmp, 'data'), defaultCwd: cleanTmp, env: cleanEnv, cleanupLegacyProgress: true });
+      try {
+        assert.equal(cleanCtx.legacyProgressCleanup?.targets?.opencode?.status, 'clean');
+        assert.equal(fs.readFileSync(cleanOcFile, 'utf8'), '# 干净规则\n');
+        assert.equal(fs.existsSync(`${cleanOcFile}.stack-agy.bak`), false);
+        assert.equal(fs.existsSync(path.join(cleanOcDir, 'opencode.json')), false);
+        assert.equal(fs.existsSync(path.join(cleanEnv.CODEX_HOME, 'AGENTS.md')), false);
+        assert.equal(fs.existsSync(path.join(cleanEnv.PI_CODING_AGENT_DIR, 'AGENTS.md')), false);
+      } finally {
+        cleanCtx.controls.close();
+      }
     } finally {
-      ctxOn.controls.close();
+      fs.rmSync(cleanTmp, { recursive: true, force: true });
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

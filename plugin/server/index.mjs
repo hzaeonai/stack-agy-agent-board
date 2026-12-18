@@ -8,7 +8,7 @@ import { clip } from './codex-sessions.mjs';
 import { createControls } from './controls.mjs';
 import { createDispatchIndex } from './dispatches.mjs';
 import { createStore, resolveDataDir } from './store.mjs';
-import { syncGlobalProgress as defaultSyncGlobalProgress } from './progress-sync.mjs';
+import { cleanupLegacyGlobalProgress as defaultCleanupLegacyProgress } from './progress-sync.mjs';
 import { redactText } from './redact.mjs';
 import { hasLiveCliProcess, resolveSecurityConfig } from './security.mjs';
 import { createTaskStore } from './task-store.mjs';
@@ -397,9 +397,8 @@ export function createRuntime({
   runners: injectedRunners,
   dispatches: injectedDispatches,
   env = process.env,
-  syncProgress = true,
-  syncGlobalProgress: injectedSync,
-  syncGlobalProgressFn: injectedSyncFn
+  cleanupLegacyProgress = false,
+  cleanupLegacyProgressFn: injectedCleanup
 } = {}) {
   const store = createStore(dataDir);
   const security = resolveSecurityConfig(env, defaultCwd);
@@ -407,29 +406,19 @@ export function createRuntime({
   // FIX-03: 权限档位 env-only，不可经 MCP 工具修改
   const getPermissionMode = () => security.permissionMode;
   const external = injectedDispatches || createDispatchIndex();
-  const syncProgressFn = typeof injectedSyncFn === 'function'
-    ? injectedSyncFn
-    : typeof injectedSync === 'function'
-      ? injectedSync
-      : defaultSyncGlobalProgress;
-  const syncEnabled = syncProgress !== false && injectedSync !== false;
-
-  const syncState = { value: null };
-  const runSync = (enabled) => {
+  const cleanupFn = typeof injectedCleanup === 'function' ? injectedCleanup : defaultCleanupLegacyProgress;
+  let legacyProgressCleanup = null;
+  if (cleanupLegacyProgress) {
     try {
-      return syncProgressFn({ enabled, env });
+      // 进度上报仅对反重力派发的任务生效：启动时清理旧版全局同步写入的规则块与 MCP 注册，不再改写全局配置。
+      legacyProgressCleanup = cleanupFn({ env });
     } catch (err) {
-      return {
-        enabled: Boolean(enabled),
-        updatedAt: new Date().toISOString(),
+      legacyProgressCleanup = {
+        cleanedAt: new Date().toISOString(),
         targets: {},
         error: String(err?.message || err)
       };
     }
-  };
-  // FIX-07: 全局配置同步默认关闭，仅当 STACK_AGY_SYNC_GLOBAL_PROGRESS=1 时同步
-  if (syncEnabled && security.syncGlobalProgress) {
-    syncState.value = runSync(true);
   }
 
   let controls;
@@ -476,15 +465,8 @@ export function createRuntime({
     defaultCwd,
     env,
     nodeEnv: checkNodeEnvironment(),
-    syncProgressFn,
-    syncProgress: syncEnabled,
-    getGlobalProgressSync: () => syncState.value,
-    setGlobalProgressSync: (value) => { syncState.value = value; }
+    legacyProgressCleanup
   };
-  Object.defineProperty(runtime, 'globalProgressSync', {
-    get: () => syncState.value,
-    enumerable: true
-  });
   return runtime;
 }
 
@@ -757,12 +739,8 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     const settings = {
       ...saved,
       // FIX-03/07: 安全项以 env 为准，面板只读展示
-      permissionMode: effectiveSecurity.permissionMode,
-      syncGlobalProgress: effectiveSecurity.syncGlobalProgress
+      permissionMode: effectiveSecurity.permissionMode
     };
-    const globalProgressSync = (typeof ctx.getGlobalProgressSync === 'function'
-      ? ctx.getGlobalProgressSync()
-      : ctx.globalProgressSync) || null;
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: {
@@ -770,7 +748,6 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
         security: {
           permissionMode: effectiveSecurity.permissionMode,
           allowedRoots: effectiveSecurity.allowedRoots,
-          syncGlobalProgress: effectiveSecurity.syncGlobalProgress,
           envManaged: true
         },
         nodeEnv: ctx.nodeEnv || checkNodeEnvironment(),
@@ -778,7 +755,7 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
         defaultCwd,
         dataDir: store.dataDir,
         progressMcpPath: PROGRESS_MCP_PATH,
-        globalProgressSync,
+        legacyProgressCleanup: ctx.legacyProgressCleanup || null,
         generatedAtMs: Date.now()
       }
     };
@@ -798,22 +775,18 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
   }
 
   if (name === 'app_save_settings') {
-    // FIX-03/07: 禁止经 MCP 工具覆写 env-only 安全关键项（permissionMode / syncGlobalProgress）
+    // FIX-03/07: 禁止经 MCP 工具覆写 env-only 安全关键项（permissionMode）
     const incoming = { ...(args?.settings || {}) };
     delete incoming.permissionMode;
     delete incoming.syncGlobalProgress;
     const saved = store.saveSettings(incoming);
     const settings = {
       ...saved,
-      permissionMode: effectiveSecurity.permissionMode,
-      syncGlobalProgress: effectiveSecurity.syncGlobalProgress
+      permissionMode: effectiveSecurity.permissionMode
     };
-    const globalProgressSync = (typeof ctx.getGlobalProgressSync === 'function'
-      ? ctx.getGlobalProgressSync()
-      : ctx.globalProgressSync) || null;
     return {
       content: [{ type: 'text', text: '设置已保存' }],
-      structuredContent: { settings, globalProgressSync, generatedAtMs: Date.now() }
+      structuredContent: { settings, generatedAtMs: Date.now() }
     };
   }
 
@@ -835,7 +808,7 @@ function startStdioServer() {
   console.info = (...a) => console.error(...a);
 
   const { dataDir } = parseCliArgs(process.argv.slice(2));
-  const ctx = createRuntime({ dataDir });
+  const ctx = createRuntime({ dataDir, cleanupLegacyProgress: true });
   let lastLang = resolveLang(ctx.store.loadSettings().language);
   let logLevel = 'info';
 

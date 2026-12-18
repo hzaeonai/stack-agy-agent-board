@@ -74,7 +74,7 @@ Task dispatch, live process control, abortability and auditability come first; c
 
 - **Event-driven truth store**: all dispatches, events and audit trails are persisted in local `tasks.sqlite` (SQLite WAL). Live events and receipts drive state transitions; historical logs are backfill-only and never overwrite event state. Unconfirmed receipts (`assumed`) land in `uncertain` until reconciled by events.
 - **Process lifecycle persistence**: child processes run in detached process groups with PID/PGID persisted in SQLite. On server restart, surviving processes are adopted so tasks remain abortable without leaving orphans.
-- **Three-layer progress tracking**: supports native checklists (`update_plan` / `todowrite`), bundled zero-dependency `progress-mcp.mjs`, and inline markers (`[progress: 45% stage]`). Both prompt hint injection (`injectProgressHint`) and global config sync (`syncGlobalProgress`) are **off by default** for zero-intrusion operation.
+- **Three-layer progress tracking (Antigravity dispatches only)**: supports native checklists (`update_plan` / `todowrite`), the bundled zero-dependency `progress-mcp.mjs` (opt-in and never auto-registered), and inline markers (`[progress: 45% stage]`). Prompt hint injection (`injectProgressHint`) only appends to the instruction of tasks dispatched from Antigravity, so direct CLI sessions in OpenCode / Codex / Pi are unaffected. On startup the plugin automatically removes legacy controlled blocks from `AGENTS.md` and the `stack_agy_progress` MCP registration from `opencode.json`; it **never writes progress rules into global config**.
 - **Context & usage (graceful degradation)**: prefers live events and official APIs (such as Pi `get_session_stats`), then backfill; missing fields display `—` without triggering full log scans. List payloads are slimmed and polling adapts between 3s (running) and 30s (idle).
 
 <a id="privacy"></a>
@@ -85,7 +85,7 @@ Task dispatch, live process control, abortability and auditability come first; c
 - **Env-only security controls (tamper-proof from MCP tools/UI)**:
   - `STACK_AGY_PERMISSION_MODE`: `readonly` (Pi `--tools read,grep,find,ls`, Codex `read-only` sandbox) | `workspace` (default) | `strict` (declines auto-approval).
   - `STACK_AGY_ALLOWED_ROOTS`: colon/comma-separated workspace allowlist (defaults to current workspace); verified via `realpath`, rejecting `/`, `$HOME`, `/Users`, `/home`, `/tmp`.
-  - `STACK_AGY_SYNC_GLOBAL_PROGRESS`: default `0` (zero edits to global CLI config); set `1` to opt in, with `.stack-agy.bak` backup before writes.
+  - `STACK_AGY_SYNC_GLOBAL_PROGRESS`: deprecated and ignored. The plugin never writes global `AGENTS.md` / `opencode.json` anymore; on startup it only removes legacy controlled progress blocks and the `stack_agy_progress` MCP entry (with `.stack-agy.bak` backup before cleanup).
   - `STACK_AGY_STOP_CODEX_DAEMON`: default `0`; set `1` to stop the Codex app-server daemon on exit.
 - **Unified approval gateway & audit**: evaluates approval requests across all three runners, blocks dangerous commands (`rm -rf /`, `mkfs`, `dd ... of=/dev/`, `git push --force`, `curl|wget ... | sh`, `sudo`, writes to `~/.ssh`/`~/.aws`/`.env`), records every decision in the `audit` table and surfaces denials in the panel.
 - **Unified redaction**: `plugin/server/redact.mjs` redacts Bearer/Basic tokens, secret assignments, API keys, JWTs, PEM private keys and URL credentials across timelines, file previews and task summaries.
@@ -140,7 +140,7 @@ There is no separate package-manager declaration, so npm commands are the suppor
 | --- | --- |
 | Plugin manifest | `plugin/plugin.json` (display name 代理任务, version 0.1.0) |
 | MCP server | `plugin/mcp_config.json` → `bin/run-node.sh server/index.mjs --data-dir=${PLUGIN_DATA}` |
-| Built-in progress MCP | `plugin/server/progress-mcp.mjs` (zero-dependency stdio MCP exposing `report_progress`) |
+| Built-in progress MCP | `plugin/server/progress-mcp.mjs` (zero-dependency stdio MCP exposing `report_progress`; opt-in, never auto-registered) |
 | Panel frontend | `plugin/dist/app.html`, a single HTML file built from `web/` |
 | Settings and dispatch records | `settings.json` and `dispatch.sqlite` in `${PLUGIN_DATA}` |
 | Session sources | Codex `~/.codex/sessions`; OpenCode `~/.local/share/opencode/opencode.db`; Pi `~/.pi/agent` |

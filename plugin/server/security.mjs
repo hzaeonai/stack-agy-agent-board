@@ -46,7 +46,6 @@ export function isPathInside(targetPath, rootPath) {
 export function resolveSecurityConfig(env = process.env, defaultCwd = process.cwd()) {
   const rawMode = String(env.STACK_AGY_PERMISSION_MODE || '').trim().toLowerCase();
   const permissionMode = PERMISSION_MODES.has(rawMode) ? rawMode : 'workspace';
-  const syncGlobalProgress = String(env.STACK_AGY_SYNC_GLOBAL_PROGRESS || '').trim() === '1';
   const stopCodexDaemon = String(env.STACK_AGY_STOP_CODEX_DAEMON || '').trim() === '1';
 
   const rawRoots = String(env.STACK_AGY_ALLOWED_ROOTS || '').trim();
@@ -73,7 +72,6 @@ export function resolveSecurityConfig(env = process.env, defaultCwd = process.cw
     permissionMode,
     allowedRoots,
     rejectedRoots,
-    syncGlobalProgress,
     stopCodexDaemon
   };
 }

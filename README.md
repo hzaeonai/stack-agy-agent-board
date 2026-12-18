@@ -74,7 +74,7 @@
 
 - **单一真源与事件驱动**：所有派发与过程事件写入本地 `tasks.sqlite`（WAL 模式），状态由实时事件与回执驱动；历史日志仅用于回填且不得覆盖事件状态。未确认回执（`assumed`）落为 `uncertain`，等待事件对账升级。
 - **进程生命周期持久化**：子进程以 detached 进程组运行，PID/PGID 落库；MCP Server 重启后启动 `adopt` 对账，仍可中止存活任务，避免孤儿进程。
-- **三层自研进度上报**：支持原生计划/待办折算（Codex `update_plan`、OpenCode `todowrite`）、内置零依赖进度 MCP（`plugin/server/progress-mcp.mjs`）及文本进度标记（`[progress: 45% 阶段说明]`）。派发提示注入（`injectProgressHint`）与全局配置同步（`syncGlobalProgress`）**默认关闭**，零侵入。
+- **三层自研进度上报（仅反重力派单生效）**：支持原生计划/待办折算（Codex `update_plan`、OpenCode `todowrite`）、内置零依赖进度 MCP（`plugin/server/progress-mcp.mjs`，仅按需手动接入）及文本进度标记（`[progress: 45% 阶段说明]`）。进度提示注入（`injectProgressHint`）只追加到反重力派发的任务指令末尾，终端直跑 OpenCode / Codex / Pi 不受影响；插件启动时会自动清理旧版全局同步遗留的 `AGENTS.md` 受控块与 `opencode.json` 中的 `stack_agy_progress` 注册，**不再向任何全局配置写入进度规则**。
 - **上下文与用量（次级优雅降级）**：优先取实时事件与官方 API（如 Pi `get_session_stats`），其次回填；任一指标缺失时稳定显示 `—`，绝不为了补指标触发全量日志解析或阻塞主链路。列表默认瘦身，面板按运行中 3s / 空闲 30s 自适应轮询。
 
 <a id="privacy"></a>
@@ -85,7 +85,7 @@
 - **环境变量只读安全策略（防模型降权）**：关键安全项仅从启动环境读取，无法通过 MCP 工具或面板修改：
   - `STACK_AGY_PERMISSION_MODE`：权限档位，可选 `readonly`（只读，Pi 自动加 `--tools read,grep,find,ls`，Codex 走 `read-only` 沙箱）/ `workspace`（默认，工作区内经策略放行）/ `strict`（严格，拒绝自动批准，需人工确认）。
   - `STACK_AGY_ALLOWED_ROOTS`：允许的工作区根目录白名单（冒号或逗号分隔，默认当前工作区）；强制 `realpath` 校验，拒绝 `/`、`$HOME`、`/Users`、`/home`、`/tmp` 作为白名单根。
-  - `STACK_AGY_SYNC_GLOBAL_PROGRESS`：是否同步全局 CLI `AGENTS.md` / `opencode.json`，默认 `0`（零改动）；设为 `1` 时启用，写前自动生成 `.stack-agy.bak` 备份。
+  - `STACK_AGY_SYNC_GLOBAL_PROGRESS`：已废弃且忽略。插件不再写入全局 `AGENTS.md` / `opencode.json`；启动时仅清理旧版遗留的受控进度块与 `stack_agy_progress` MCP 注册（清理前生成 `.stack-agy.bak` 备份）。
   - `STACK_AGY_STOP_CODEX_DAEMON`：退出时是否顺带停止 Codex app-server daemon，默认 `0`。
 - **统一审批网关与危险命令审计**：三端审批请求统一经安全网关评估，拦截 `rm -rf /`、`mkfs`、`dd ... of=/dev/`、`git push --force`、`curl|wget ... | sh`、`sudo`、写入 `~/.ssh`/`~/.aws`/`.env` 等高危操作；全部审批与拦截记录落 `tasks.sqlite` 的 `audit` 表并在面板详情页告警展示。
 - **全链路脱敏**：统一脱敏模块（`plugin/server/redact.mjs`）覆盖时间线、文件预览与任务描述，自动脱敏 Bearer/Basic 令牌、常见密钥赋值、API Key、JWT、私钥 PEM 及 URL 内嵌密码。
@@ -140,7 +140,7 @@ npm test
 | --- | --- |
 | 插件清单 | `plugin/plugin.json`（显示名「代理任务」，版本 0.1.0） |
 | MCP Server | `plugin/mcp_config.json` → `bin/run-node.sh server/index.mjs --data-dir=${PLUGIN_DATA}` |
-| 内置进度 MCP | `plugin/server/progress-mcp.mjs`（零外部依赖，暴露 `report_progress` 工具） |
+| 内置进度 MCP | `plugin/server/progress-mcp.mjs`（零外部依赖，暴露 `report_progress` 工具；仅按需手动接入，不自动注册） |
 | 面板前端 | `plugin/dist/app.html`，由 `web/` 构建出的单文件 HTML |
 | 设置与派单记录 | `${PLUGIN_DATA}` 下的 `settings.json` 与 `dispatch.sqlite` |
 | 会话来源 | Codex `~/.codex/sessions`；OpenCode `~/.local/share/opencode/opencode.db`；Pi `~/.pi/agent` |

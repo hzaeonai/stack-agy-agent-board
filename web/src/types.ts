@@ -85,19 +85,4 @@ export type Settings = {
   defaultRunner: RunnerId;
   permissionMode: PermissionMode;
   injectProgressHint: boolean;
-  syncGlobalProgress: boolean;
-};
-
-export type GlobalProgressSyncTargetStatus = 'synced' | 'removed' | 'clean' | 'skipped' | 'error';
-
-export type GlobalProgressSyncTarget = {
-  status: GlobalProgressSyncTargetStatus;
-  path: string;
-  message?: string;
-};
-
-export type GlobalProgressSync = {
-  enabled: boolean;
-  updatedAt: string;
-  targets: Partial<Record<RunnerId, GlobalProgressSyncTarget>>;
 };

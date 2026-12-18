@@ -14,11 +14,10 @@ import {
   Target, Terminal, User, Users, Wrench, XCircle, Zap
 } from 'lucide-react';
 import { makeT, pickLang, type Lang, type MsgKey, type T } from './i18n';
-import type { GlobalProgressSync, GlobalProgressSyncTargetStatus, PermissionMode, RunnerFilter, RunnerId, RunnerInfo, SessionDetail, SessionSummary, Settings, Status, TimelineItem } from './types';
+import type { PermissionMode, RunnerFilter, RunnerId, RunnerInfo, SessionDetail, SessionSummary, Settings, Status, TimelineItem } from './types';
 
 const RUNNER_LABELS: Record<RunnerId, string> = { codex: 'Codex', opencode: 'OpenCode', pi: 'Pi' };
 const RUNNER_FILTERS: RunnerFilter[] = ['all', 'codex', 'opencode', 'pi'];
-const GLOBAL_SYNC_RUNNERS: RunnerId[] = ['opencode', 'codex', 'pi'];
 function makeKey(s: { runner?: RunnerId; id: string }) { return `${s.runner || 'codex'}:${s.id}`; }
 
 type Props = { app: App; initial: Record<string, unknown> };
@@ -674,11 +673,10 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
 }
 
 // ---------- 设置 ----------
-function SettingsPage({ settings, runners, progressMcpPath, globalProgressSync, hostedPane, t, onChange, onBack, notify }: {
+function SettingsPage({ settings, runners, progressMcpPath, hostedPane, t, onChange, onBack, notify }: {
   settings: Settings | null;
   runners: RunnerInfo[];
   progressMcpPath: string;
-  globalProgressSync: GlobalProgressSync | null;
   hostedPane: boolean;
   t: T;
   onChange: (patch: Partial<Settings>) => void;
@@ -689,14 +687,6 @@ function SettingsPage({ settings, runners, progressMcpPath, globalProgressSync, 
   const pollOptions = settings && !POLL_OPTIONS.includes(settings.pollSec)
     ? [...POLL_OPTIONS, settings.pollSec].sort((a, b) => a - b)
     : POLL_OPTIONS;
-  const syncStatusLabel = (status: GlobalProgressSyncTargetStatus | undefined) => {
-    if (!status) return t('syncStatusUnknown');
-    if (status === 'synced') return t('syncStatusSynced');
-    if (status === 'removed') return t('syncStatusRemoved');
-    if (status === 'clean') return t('syncStatusClean');
-    if (status === 'skipped') return t('syncStatusSkipped');
-    return t('syncStatusError');
-  };
   useEffect(() => { heading.current?.focus(); }, []);
 
   return (
@@ -757,25 +747,6 @@ function SettingsPage({ settings, runners, progressMcpPath, globalProgressSync, 
               <Toggle.Thumb />
             </Toggle.Root>
           </div>
-          <div className="settings-row">
-            <Globe size={17} aria-hidden="true" />
-            <div className="settings-label">
-              <h3>{t('syncGlobalProgress')}</h3>
-              <p>{t('syncGlobalProgressHelp')}（默认关闭，仅当 STACK_AGY_SYNC_GLOBAL_PROGRESS=1 时启用）</p>
-              <div className="global-sync-status" role="status">
-                {GLOBAL_SYNC_RUNNERS.map((id, index) => {
-                  const target = globalProgressSync?.targets?.[id];
-                  const label = syncStatusLabel(target?.status);
-                  return (
-                    <span key={id} title={target?.message || target?.path || undefined}>
-                      {index > 0 && ' · '}{RUNNER_LABELS[id]} {label}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-            <span className="badge">{settings.syncGlobalProgress ? 'ON (env)' : 'OFF (env)'}</span>
-          </div>
           <div className="settings-row settings-mcp-row">
             <Terminal size={17} aria-hidden="true" />
             <div className="settings-label">
@@ -818,7 +789,6 @@ export function UI({ app, initial }: Props) {
   const [runnerFilter, setRunnerFilter] = useState<RunnerFilter>('all');
   const [runners, setRunners] = useState<RunnerInfo[]>([]);
   const [progressMcpPath, setProgressMcpPath] = useState('');
-  const [globalProgressSync, setGlobalProgressSync] = useState<GlobalProgressSync | null>(null);
   const [defaultCwd, setDefaultCwd] = useState('');
   const [query, setQuery] = useState('');
   const [sessions, setSessions] = useState<SessionSummary[] | null>(null);
@@ -863,18 +833,17 @@ export function UI({ app, initial }: Props) {
   useEffect(() => {
     void (async () => {
       try {
-        const st = await callTool<{ settings: Settings; lang?: string; runners?: RunnerInfo[]; defaultCwd?: string; progressMcpPath?: string; globalProgressSync?: GlobalProgressSync | null }>(app, 'app_get_state');
+        const st = await callTool<{ settings: Settings; lang?: string; runners?: RunnerInfo[]; defaultCwd?: string; progressMcpPath?: string }>(app, 'app_get_state');
         setSettings(st.settings);
         if (st.lang) setServerLang(st.lang);
         if (st.runners) setRunners(st.runners);
         if (st.defaultCwd) setDefaultCwd(st.defaultCwd);
         if (st.progressMcpPath) setProgressMcpPath(st.progressMcpPath);
-        setGlobalProgressSync(st.globalProgressSync ?? null);
         setDays(st.settings.days);
 
       } catch (e) {
         setError(errText(e));
-        setSettings({ version: 2, language: 'auto', days: 3, pollSec: 3, defaultRunner: 'codex', permissionMode: 'workspace', injectProgressHint: false, syncGlobalProgress: false });
+        setSettings({ version: 2, language: 'auto', days: 3, pollSec: 3, defaultRunner: 'codex', permissionMode: 'workspace', injectProgressHint: false });
       }
     })();
   }, [app]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -923,11 +892,10 @@ export function UI({ app, initial }: Props) {
     const previous = settings;
     setSettings(p => p ? { ...p, ...patch } : p);
     try {
-      const r = await callTool<{ settings: Settings; lang: string; globalProgressSync?: GlobalProgressSync | null }>(app, 'app_save_settings', { settings: patch });
+      const r = await callTool<{ settings: Settings; lang: string }>(app, 'app_save_settings', { settings: patch });
       if (request !== settingsRequest.current) return;
       setSettings(r.settings);
       setServerLang(r.lang);
-      if (r.globalProgressSync !== undefined) setGlobalProgressSync(r.globalProgressSync);
       notify(makeT(pickLang(r.settings.language, app.getHostContext()?.locale, r.lang))('saved'));
     } catch (e) {
       if (request !== settingsRequest.current) return;
@@ -1007,7 +975,7 @@ export function UI({ app, initial }: Props) {
           <div className="split">{list}<section className="pane">{view}</section></div>
         )}
       </div>
-      {activePage === 'settings' && <SettingsPage settings={settings} runners={runners} progressMcpPath={progressMcpPath} globalProgressSync={globalProgressSync} hostedPane={hostedPane} t={t} notify={notify}
+      {activePage === 'settings' && <SettingsPage settings={settings} runners={runners} progressMcpPath={progressMcpPath} hostedPane={hostedPane} t={t} notify={notify}
         onChange={patch => void saveSettings(patch)}
         onBack={() => {
           returningFromSettings.current = true;
