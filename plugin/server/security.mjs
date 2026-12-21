@@ -49,6 +49,7 @@ export function resolveSecurityConfig(env = process.env, defaultCwd = process.cw
   const stopCodexDaemon = String(env.STACK_AGY_STOP_CODEX_DAEMON || '').trim() === '1';
 
   const rawRoots = String(env.STACK_AGY_ALLOWED_ROOTS || '').trim();
+  const explicitRoots = Boolean(rawRoots);
   const candidates = rawRoots
     ? rawRoots.split(/[:,]/).map((s) => s.trim()).filter(Boolean)
     : (defaultCwd ? [defaultCwd] : []);
@@ -71,9 +72,35 @@ export function resolveSecurityConfig(env = process.env, defaultCwd = process.cw
   return {
     permissionMode,
     allowedRoots,
+    explicitRoots,
     rejectedRoots,
     stopCodexDaemon
   };
+}
+
+/**
+ * 仅在未显式配置 STACK_AGY_ALLOWED_ROOTS 时，吸收 MCP 宿主通过 roots/list 宣告的合法工作区目录；
+ * 仍强制执行 realpath 归一化与 FORBIDDEN_ROOTS 拦截。
+ */
+export function applyDynamicRoots(securityConfig, rootPaths = []) {
+  if (!securityConfig || securityConfig.explicitRoots) return securityConfig;
+  const accepted = [];
+  for (const item of rootPaths) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    let candidate = item.trim();
+    if (candidate.startsWith('file://')) {
+      try { candidate = decodeURIComponent(new URL(candidate).pathname); } catch { continue; }
+    }
+    if (!path.isAbsolute(candidate)) continue;
+    const resolved = safeRealpath(candidate);
+    if (isForbiddenRoot(resolved)) continue;
+    if (!accepted.includes(resolved)) accepted.push(resolved);
+  }
+  if (accepted.length) {
+    const merged = [...new Set([...accepted, ...(securityConfig.allowedRoots || [])])];
+    securityConfig.allowedRoots = merged;
+  }
+  return securityConfig;
 }
 
 export function validateAllowedCwd(targetCwd, securityConfig) {
@@ -146,24 +173,162 @@ export function evaluateApproval({
   return { decision: 'accept', reason: '工作区档位（workspace）策略放行', source: 'policy' };
 }
 
-/** 三端通用 git worktree 隔离（FIX-05） */
-export function createTaskWorktree(repoDir, dataDir, taskId) {
-  const top = execFileSync('git', ['-C', repoDir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  const safeId = String(taskId || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || String(Date.now());
-  const worktreesDir = path.join(dataDir, 'worktrees');
-  fs.mkdirSync(worktreesDir, { recursive: true, mode: 0o700 });
-  const target = path.join(worktreesDir, `wt-${safeId}-${Date.now()}`);
-  execFileSync('git', ['-C', top, 'worktree', 'add', '--detach', target, 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  return { repoRoot: top, worktreePath: target };
-}
-
-export function removeTaskWorktree(repoDir, worktreePath) {
-  if (!worktreePath || !fs.existsSync(worktreePath)) return false;
+/** 三端通用 git worktree 具名分支隔离（升级版：含状态巡检、安全合并与清理闭环） */
+export function isGitRepository(dir) {
+  if (!dir || !fs.existsSync(dir)) return false;
   try {
-    execFileSync('git', ['-C', repoDir, 'worktree', 'remove', '--force', worktreePath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    execFileSync('git', ['-C', dir, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     return true;
   } catch {
     return false;
+  }
+}
+
+export function createTaskWorktree(repoDir, dataDir, taskId, runner = 'task') {
+  const top = execFileSync('git', ['-C', repoDir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const baseBranch = (() => {
+    try {
+      return execFileSync('git', ['-C', top, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    } catch { return 'HEAD'; }
+  })();
+  const baseDirty = (() => {
+    try {
+      return Boolean(execFileSync('git', ['-C', top, 'status', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim());
+    } catch { return false; }
+  })();
+  const safeRunner = String(runner || 'task').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'task';
+  const safeId = String(taskId || Date.now()).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || String(Date.now());
+  const suffix = Date.now().toString(36).slice(-5);
+  const branchName = `agy/${safeRunner}-${safeId}-${suffix}`;
+  const worktreesDir = path.join(dataDir, 'worktrees');
+  fs.mkdirSync(worktreesDir, { recursive: true, mode: 0o700 });
+  const target = path.join(worktreesDir, `wt-${safeRunner}-${safeId}-${suffix}`);
+  execFileSync('git', ['-C', top, 'worktree', 'add', '-b', branchName, target, 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  return { repoRoot: top, baseBranch, branchName, worktreePath: target, baseDirty };
+}
+
+export function inspectTaskWorktree(repoDir, worktreePath, branchName = '', baseBranch = '') {
+  const exists = Boolean(worktreePath && fs.existsSync(worktreePath));
+  if (!exists) {
+    return { exists: false, worktreePath: worktreePath || '', branchName, baseBranch, dirtyCount: 0, aheadCommits: 0, diffStat: '', files: [] };
+  }
+  const branch = branchName || (() => {
+    try {
+      return execFileSync('git', ['-C', worktreePath, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    } catch { return ''; }
+  })();
+  const statusOut = (() => {
+    try {
+      return execFileSync('git', ['-C', worktreePath, 'status', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    } catch { return ''; }
+  })();
+  const dirtyLines = statusOut ? statusOut.split('\n').filter(Boolean) : [];
+  const base = baseBranch || (() => {
+    try {
+      return execFileSync('git', ['-C', repoDir, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    } catch { return 'HEAD'; }
+  })();
+  const aheadCommits = (() => {
+    try {
+      const n = Number(execFileSync('git', ['-C', worktreePath, 'rev-list', '--count', `${base}..HEAD`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim());
+      return Number.isFinite(n) ? n : 0;
+    } catch { return 0; }
+  })();
+  const diffStat = (() => {
+    try {
+      const committed = aheadCommits > 0
+        ? execFileSync('git', ['-C', worktreePath, 'diff', '--stat', `${base}...HEAD`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+        : '';
+      const working = dirtyLines.length > 0
+        ? execFileSync('git', ['-C', worktreePath, 'diff', '--stat'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+        : '';
+      return [committed, working].filter(Boolean).join('\n');
+    } catch { return ''; }
+  })();
+  const files = dirtyLines.map((l) => l.slice(3).trim()).filter(Boolean);
+  return {
+    exists: true,
+    worktreePath,
+    branchName: branch,
+    baseBranch: base,
+    dirtyCount: dirtyLines.length,
+    aheadCommits,
+    diffStat,
+    files
+  };
+}
+
+export function mergeTaskWorktree(repoDir, worktreePath, branchName = '') {
+  if (!worktreePath || !fs.existsSync(worktreePath)) {
+    return { ok: false, message: '独立 Worktree 目录不存在或已清理。' };
+  }
+  const top = execFileSync('git', ['-C', repoDir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const branch = branchName || execFileSync('git', ['-C', worktreePath, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  if (!branch || branch === 'HEAD') {
+    return { ok: false, message: '无法确定 Worktree 分支名，请手动合并。' };
+  }
+  // 1. 保护主仓库现场：主仓库有未提交改动时拒绝合并
+  const mainDirty = execFileSync('git', ['-C', top, 'status', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  if (mainDirty) {
+    return { ok: false, message: '主仓库存在未提交改动，请先提交或暂存后再合回 Worktree 分支。' };
+  }
+  // 2. 若 worktree 内还有未提交改动，自动提交到独立分支
+  const wtDirty = execFileSync('git', ['-C', worktreePath, 'status', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  if (wtDirty) {
+    execFileSync('git', ['-C', worktreePath, 'add', '-A'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    execFileSync('git', ['-C', worktreePath, 'commit', '-m', `chore(agy): worktree changes from ${branch}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  }
+  // 3. 尝试安全合回主仓库当前分支；若冲突立即回滚
+  try {
+    const out = execFileSync('git', ['-C', top, 'merge', '--no-ff', branch, '-m', `merge: ${branch}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    return { ok: true, branchName: branch, message: out || `已成功将 ${branch} 合并回当前分支。` };
+  } catch {
+    let conflictFiles = [];
+    try {
+      const raw = execFileSync('git', ['-C', top, 'diff', '--name-only', '--diff-filter=U'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+      conflictFiles = raw ? raw.split('\n').filter(Boolean) : [];
+    } catch { /* ignore */ }
+    try {
+      execFileSync('git', ['-C', top, 'merge', '--abort'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch { /* ignore */ }
+    return {
+      ok: false,
+      conflict: true,
+      branchName: branch,
+      conflictFiles,
+      message: conflictFiles.length
+        ? `合并存在冲突已自动中止（未污染主分支），冲突文件：${conflictFiles.join(', ')}`
+        : '合并存在冲突已自动中止（主分支保持原状），请手动处理分支合并。'
+    };
+  }
+}
+
+export function removeTaskWorktree(repoDir, worktreePath, { branchName = '', force = false } = {}) {
+  if (!worktreePath || !fs.existsSync(worktreePath)) return { ok: false, removed: false, message: 'Worktree 目录不存在。' };
+  const top = (() => {
+    try {
+      return execFileSync('git', ['-C', repoDir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    } catch { return repoDir; }
+  })();
+  const info = inspectTaskWorktree(top, worktreePath, branchName);
+  if (!force && (info.dirtyCount > 0 || info.aheadCommits > 0)) {
+    return {
+      ok: false,
+      removed: false,
+      needsConfirm: true,
+      message: `Worktree 仍有未合并改动（${info.aheadCommits} 个提交 / ${info.dirtyCount} 个未提交文件），确认强制清理将丢弃这些改动。`
+    };
+  }
+  try {
+    execFileSync('git', ['-C', top, 'worktree', 'remove', '--force', worktreePath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    if (info.branchName && info.branchName.startsWith('agy/')) {
+      try {
+        execFileSync('git', ['-C', top, 'branch', '-D', info.branchName], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      } catch { /* ignore branch delete error */ }
+    }
+    return { ok: true, removed: true, branchName: info.branchName, message: '已清理独立 Worktree 与临时分支。' };
+  } catch (err) {
+    return { ok: false, removed: false, message: `清理失败：${String(err?.message || err)}` };
   }
 }
 

@@ -6,7 +6,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { previewSessionFile, previewWorkspaceFile } from './file-preview.mjs';
 import { scanWorkspaceFiles } from './workspace-files.mjs';
-import { calcChecklistProgress, computeTokenMetrics, extractTextProgress } from './progress.mjs';
+import { calcChecklistProgress, cleanIntentSnippet, computeTokenMetrics, deriveExecutionPhase, extractTextProgress, summarizeChecklist } from './progress.mjs';
 import { redactText } from './redact.mjs';
 
 export const PREVIEW_CHARS = 600;
@@ -202,10 +202,11 @@ export function createSessionState(file, { keepItems = false } = {}) {
     meta: null, model: '', effort: '', sandbox: '', approval: '',
     startedAt: '', lastEventAt: '', firstPrompt: '', finalMessage: '', lastAgentMessage: '', lastActivity: '', lastActivitySeq: 0,
     turns: [], turnsById: new Map(), openTurn: null,
-    progress: null, promptSeq: 0, tokens: null, windowLimit: null, context: null,
+    progress: null, checklist: null, lastReasoning: '', promptSeq: 0, tokens: null, windowLimit: null, context: null,
     steps: 0, compactions: 0, lastCompaction: null, compactionIds: new Set(),
     counts: { commands: 0, failedCommands: 0, fileChanges: 0, mcp: 0, web: 0, messages: 0, subagents: 0 },
     files: new Map(), receipts: new Map(), agentEvents: new Map(),
+    phaseItems: [],
     items: []
   };
 }
@@ -213,6 +214,10 @@ export function createSessionState(file, { keepItems = false } = {}) {
 function pushItem(state, ts, turnId, norm, turn = turnId ? state.turnsById.get(turnId) : state.openTurn) {
   const step = STEP_KINDS.has(norm.kind);
   if (step) state.steps += 1;
+  if (norm.kind === 'file' || norm.kind === 'command') {
+    state.phaseItems.push({ kind: norm.kind, title: norm.title || '', status: norm.status || '', exitCode: norm.exitCode ?? null });
+    if (state.phaseItems.length > 400) state.phaseItems.shift();
+  }
   state.seq += 1;
   if (!state.keepItems) return;
   const full = String(norm.full ?? '');
@@ -544,6 +549,12 @@ export function summarize(state, now = Date.now()) {
     model: state.model, effort: state.effort, sandbox: state.sandbox, approval: state.approval,
     title: taskTitle(state.firstPrompt),
     status, progress: state.progress,
+    phaseState: deriveExecutionPhase(state.phaseItems, {
+      status,
+      filesTouched: state.files.size,
+      currentIntent: state.lastReasoning || '',
+      checklist: state.checklist
+    }),
     startedAt: state.startedAt, lastEventAt: state.lastEventAt,
     elapsedMs,
     turns: state.turns.length,
@@ -655,17 +666,19 @@ export function createSessionRepo({ codexHome = resolveCodexHome(), detailCacheS
   return {
     sessionsDir,
     exists() { try { return fs.statSync(sessionsDir).isDirectory(); } catch { return false; } },
-    list({ days = 3, source = 'all', query = '', limit = 200, dispatches } = {}) {
+    list({ days = 3, source = 'all', query = '', limit = 200, dispatches, onlyDispatched = false } = {}) {
       const t = now();
       const files = listRolloutFiles(sessionsDir, { days, now: t });
       const q = String(query || '').trim().toLowerCase();
       const rows = [];
       for (const f of files) {
-        if (dispatches && !dispatches.has(f.id)) continue;
+        const isDispatched = Boolean(dispatches?.has(f.id));
+        if (dispatches && onlyDispatched && !isDispatched) continue;
         const s = f.id && details.has(f.file) ? refreshState(details.get(f.file)) : summaryState(f.file);
         const row = summarize(s, t);
+        row.dispatchedBy = isDispatched ? 'antigravity' : 'local';
         if (dispatches?.get(f.id)) row.title = dispatches.get(f.id);
-        if (dispatches?.has(f.id)) row.source = 'exec';
+        if (isDispatched) row.source = 'exec';
         if (source !== 'all' && row.source !== source) continue;
         if (q && !`${row.title} ${s.firstPrompt} ${row.cwd} ${row.id} ${row.model}`.toLowerCase().includes(q)) continue;
         // 列表不携带长回复；详情读取时再返回。

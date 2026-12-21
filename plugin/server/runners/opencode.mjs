@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { clip, PREVIEW_CHARS, FULL_CHARS, STALE_MS, taskTitle } from '../codex-sessions.mjs';
 import { previewSessionFile, toPreviewState } from '../file-preview.mjs';
 import { scanWorkspaceFiles } from '../workspace-files.mjs';
-import { calcChecklistProgress, computeTokenMetrics, extractTextProgress } from '../progress.mjs';
+import { calcChecklistProgress, cleanIntentSnippet, computeTokenMetrics, deriveExecutionPhase, extractTextProgress, summarizeChecklist } from '../progress.mjs';
 import { killProcessGroup } from '../security.mjs';
 import { loadOpenCodeContextLimits, lookupContextWindow, RUNNER_META, redactText, resolveBinary } from './registry.mjs';
 
@@ -149,6 +149,10 @@ export function buildOpenCodeListSummary(sessionRow, { active = false, now = Dat
     lastEventAt,
     elapsedMs,
     progress: status === 'completed' ? 100 : null,
+    phaseState: deriveExecutionPhase([], {
+      status,
+      filesTouched: Number(sessionRow.summary_files || 0)
+    }),
     turns: 0,
     currentTurnStartedAt: startedAt,
     counts: { commands: 0, failedCommands: 0, fileChanges: 0, mcp: 0, web: 0, messages: 0, subagents: 0, filesTouched: Number(sessionRow.summary_files || 0) },
@@ -196,6 +200,8 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
   let elapsedMs = 0;
   let llmDurationMs = 0;
   let progress = null;
+  let checklist = null;
+  let latestReasoning = '';
   let context = null;
   let compactions = 0;
 
@@ -288,6 +294,11 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
       for (const p of parts) {
         const pd = parseJson(p.data, {}) || {};
         const pts = isoFromMs(p.time_created || msg.time_created);
+        if (p.type === 'reasoning' && pd.text) {
+          const snippet = cleanIntentSnippet(redactText(String(pd.text)));
+          if (snippet) latestReasoning = snippet;
+          continue;
+        }
         if (p.type === 'text' && pd.text) {
           const text = String(pd.text).trim();
           if (!text) continue;
@@ -326,11 +337,12 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
                 }
               } else if (['todowrite', 'todo_write', 'update_plan', 'plan_update'].includes(ncName)) {
                 const list = Array.isArray(ncInput.todos) ? ncInput.todos : Array.isArray(ncInput.plan) ? ncInput.plan : Array.isArray(ncInput.items) ? ncInput.items : null;
-                const pct = calcChecklistProgress(list);
-                if (ncStatus !== 'failed' && pct !== null) {
-                  progress = pct;
+                const cl = summarizeChecklist(list);
+                if (ncStatus !== 'failed' && cl) {
+                  progress = cl.percent;
+                  checklist = cl;
                   progressHits += 1;
-                  pushItem({ kind: 'progress', ts: pts, status: ncStatus, title: `${pct}%`, full: '' });
+                  pushItem({ kind: 'progress', ts: pts, status: ncStatus, title: `${cl.percent}%`, full: '' });
                 }
               }
             }
@@ -347,10 +359,11 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
             }
           } else if (kind === 'plan') {
             const list = Array.isArray(input.todos) ? input.todos : Array.isArray(input.plan) ? input.plan : Array.isArray(input.items) ? input.items : null;
-            const pct = calcChecklistProgress(list);
-            if (status !== 'failed' && pct !== null) {
-              progress = pct;
-              pushItem({ kind: 'progress', ts: pts, status, title: `${pct}%`, full: '' });
+            const cl = summarizeChecklist(list);
+            if (status !== 'failed' && cl) {
+              progress = cl.percent;
+              checklist = cl;
+              pushItem({ kind: 'progress', ts: pts, status, title: `${cl.percent}%`, full: '' });
             } else {
               pushItem({ kind: 'other', ts: pts, status, durationMs: dur, title: clip(tname, 180), full: outText || JSON.stringify({ tool: tname, input }, null, 2) });
             }
@@ -477,6 +490,12 @@ export function parseOpenCodeSession(sessionRow, messageRows = [], partRows = []
     lastEventAt,
     elapsedMs,
     progress: progress ?? (status === 'completed' ? 100 : null),
+    phaseState: deriveExecutionPhase(items, {
+      status,
+      filesTouched: counts.filesTouched,
+      currentIntent: latestReasoning,
+      checklist
+    }),
     turns: turns.length,
     currentTurnStartedAt: turns.at(-1)?.startedAt || startedAt,
     counts,
@@ -504,6 +523,30 @@ function extractSessionIdFromJsonLine(line) {
   } catch { /* ignore non-json */ }
   const m = /\b(ses_[A-Za-z0-9_-]{8,})\b/.exec(line);
   return m ? m[1] : '';
+}
+
+const VALID_OPENCODE_VARIANTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+export function normalizeOpenCodeModelOptions(options = {}) {
+  const rawModel = typeof options.model === 'string' ? options.model.trim() : '';
+  const rawThinking = typeof options.thinking === 'string' ? options.thinking.trim().toLowerCase() : '';
+  let baseModel = rawModel;
+  let variant = VALID_OPENCODE_VARIANTS.has(rawThinking) ? rawThinking : '';
+  if (rawModel.includes('#')) {
+    const hashIdx = rawModel.indexOf('#');
+    baseModel = rawModel.slice(0, hashIdx).trim();
+    const inlineVariant = rawModel.slice(hashIdx + 1).trim().toLowerCase();
+    if (VALID_OPENCODE_VARIANTS.has(inlineVariant) && !variant) variant = inlineVariant;
+  }
+  const cliModel = baseModel ? (variant ? `${baseModel}#${variant}` : baseModel) : '';
+  let modelRef = undefined;
+  if (baseModel) {
+    const slashIdx = baseModel.indexOf('/');
+    modelRef = slashIdx > 0
+      ? { providerID: baseModel.slice(0, slashIdx), modelID: baseModel.slice(slashIdx + 1) }
+      : baseModel;
+  }
+  return { baseModel, variant, cliModel, modelRef };
 }
 
 /** WP-2 (FIX-20): OpenCode `opencode serve` 轻量 HTTP + SSE 客户端（基于本机 v2.5.1 /openapi.json 实测路由） */
@@ -661,18 +704,22 @@ function createOpenCodeServerClient({ bin, onEvent = () => {}, onApprovalRequest
       });
       const id = created?.id || created?.data?.id;
       if (!id) throw new Error('OpenCode serve 未返回会话 ID');
+      const { modelRef, variant } = normalizeOpenCodeModelOptions(options);
       await api('POST', `/api/session/${encodeURIComponent(id)}/prompt`, {
         parts: [{ type: 'text', text }],
-        ...(options.model ? { model: options.model } : {}),
+        ...(modelRef ? { model: modelRef } : {}),
+        ...(variant ? { variant } : {}),
         ...(options.agent ? { agent: options.agent } : {})
       });
       activeSessionIds.add(id);
       return { id, turn: String(Date.now()), pid: proc?.pid || null, pgid: proc?.pid || null, procComm: 'opencode', receipt: 'confirmed', title: taskTitle(text) };
     },
     async continueSession({ id, text, options = {} }) {
+      const { modelRef, variant } = normalizeOpenCodeModelOptions(options);
       await api('POST', `/api/session/${encodeURIComponent(id)}/prompt`, {
         parts: [{ type: 'text', text }],
-        ...(options.model ? { model: options.model } : {}),
+        ...(modelRef ? { model: modelRef } : {}),
+        ...(variant ? { variant } : {}),
         ...(options.agent ? { agent: options.agent } : {})
       });
       activeSessionIds.add(id);
@@ -763,7 +810,8 @@ export function createOpenCodeRunner({
     if (getPermissionMode() === 'workspace') args.push('--auto');
     if (sessionId) args.push('--session', sessionId);
     else args.push('--title', taskTitle(text).slice(0, 80));
-    if (options.model) args.push('--model', String(options.model));
+    const { cliModel } = normalizeOpenCodeModelOptions(options);
+    if (cliModel) args.push('--model', cliModel);
     if (options.agent) args.push('--agent', String(options.agent));
     if (options.worktree) args.push('--worktree');
     args.push(text);
@@ -853,7 +901,8 @@ export function createOpenCodeRunner({
     exists() { return fs.existsSync(dbPath); },
     isActive(id) { return activeProcs.has(id) || Boolean(server?.isActive(id)); },
     // FIX-10: 列表不扫描 session_part，改用 session_v2 轻量摘要 + 缓存
-    list({ days = 3, dispatches, query = '', limit } = {}) {
+    list({ days = 3, dispatches, onlyDispatched = false, query = '', limit } = {}) {
+      const optionsOnlyDispatched = Boolean(onlyDispatched);
       const db = openDb();
       if (!db) return [];
       const cutoff = Date.now() - Math.max(1, Math.min(90, Number(days) || 3)) * 86400000;
@@ -863,7 +912,10 @@ export function createOpenCodeRunner({
         const out = [];
         const contextLimits = loadOpenCodeContextLimits(process.env, dbPath);
         for (const row of rows) {
-          if (dispatches && !dispatches.has(row.id)) continue;
+          const isDispatched = Boolean(dispatches?.has(row.id));
+          if (dispatches && optionsOnlyDispatched) {
+            if (!isDispatched) continue;
+          }
           const active = activeProcs.has(row.id) || Boolean(server?.isActive(row.id));
           const stamp = `${row.time_updated}:${row.time_busy}:${row.time_idle}:${active}`;
           let summary = listSummaryCache.get(row.id)?.stamp === stamp ? { ...listSummaryCache.get(row.id).summary } : null;
@@ -871,6 +923,7 @@ export function createOpenCodeRunner({
             summary = buildOpenCodeListSummary(row, { active, contextLimits });
             listSummaryCache.set(row.id, { stamp, summary });
           }
+          summary.dispatchedBy = isDispatched ? 'antigravity' : 'local';
           const customTitle = dispatches?.get(row.id);
           if (customTitle) summary.title = customTitle;
           if (q && !`${summary.title} ${summary.project} ${summary.cwd} ${summary.model} ${summary.id}`.toLowerCase().includes(q)) continue;

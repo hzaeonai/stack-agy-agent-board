@@ -10,8 +10,7 @@ export const DEFAULT_SETTINGS = {
   days: 3,
   pollSec: 3,
   defaultRunner: 'codex',
-  permissionMode: 'workspace',
-  injectProgressHint: false
+  permissionMode: 'workspace'
 };
 
 const LANGS = new Set(['auto', 'zh-CN', 'zh-TW', 'en']);
@@ -27,7 +26,6 @@ export function sanitizeSettings(raw = {}) {
   if (RUNNER_IDS.includes(raw.defaultRunner)) out.defaultRunner = raw.defaultRunner;
   if (PERM_MODES.has(raw.permissionMode)) out.permissionMode = raw.permissionMode;
   else if (raw.permissionMode === 'auto') out.permissionMode = 'workspace';
-  if (typeof raw.injectProgressHint === 'boolean') out.injectProgressHint = raw.injectProgressHint;
   return out;
 }
 

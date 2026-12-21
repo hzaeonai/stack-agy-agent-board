@@ -5,14 +5,22 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import test from 'node:test';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import {
   PROGRESS_HINT_PROMPT,
   appendProgressHint,
   calcChecklistProgress,
+  cleanIntentSnippet,
+  deriveExecutionPhase,
   extractTextProgress
 } from '../plugin/server/progress.mjs';
+import {
+  createTaskWorktree,
+  inspectTaskWorktree,
+  mergeTaskWorktree,
+  removeTaskWorktree
+} from '../plugin/server/security.mjs';
 import {
   applyRecord,
   createSessionState,
@@ -429,127 +437,101 @@ test('Pi 解析器支持任意 report_progress、todowrite/update_plan 与文本
   assert.equal(text.summary.progress, 73);
 });
 
-test('progress-mcp.mjs 真实子进程 stdio JSON-RPC 端到端测试', async () => {
-  const script = path.resolve('plugin/server/progress-mcp.mjs');
-  const child = spawn(process.execPath, [script], { stdio: ['pipe', 'pipe', 'pipe'] });
-  const rl = readline.createInterface({ input: child.stdout });
-  const pending = new Map();
-  rl.on('line', (line) => {
-    const msg = JSON.parse(line);
-    if (msg.id != null && pending.has(msg.id)) {
-      pending.get(msg.id)(msg);
-      pending.delete(msg.id);
-    }
-  });
-  const call = (id, method, params = {}) => new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`等待 JSON-RPC 响应超时：${method}`));
-    }, 5000);
-    pending.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-  });
-  try {
-    const init = await call(1, 'initialize', { protocolVersion: '2024-11-05' });
-    assert.equal(init.result.serverInfo.name, 'progress-mcp');
-    assert.equal(init.result.protocolVersion, '2024-11-05');
+test('deriveExecutionPhase 零侵入四段式阶段推导（调研 -> 修改 -> 验证 -> 迭代 -> 完成）', () => {
+  const explore = deriveExecutionPhase([
+    { kind: 'command', title: 'grep -rn "login" src/' }
+  ], { status: 'running', currentIntent: '**Checking** login route first. Next I will edit it.' });
+  assert.equal(explore.stage, 'explore');
+  assert.equal(explore.stageIndex, 0);
+  assert.equal(explore.verifyState, 'idle');
+  assert.equal(explore.currentIntent, 'Checking login route first.');
 
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-    const pong = await call(2, 'ping');
-    assert.deepEqual(pong.result, {});
+  const impl = deriveExecutionPhase([
+    { kind: 'command', title: 'cat src/app.ts' },
+    { kind: 'file', title: 'edit: src/app.ts' }
+  ], { status: 'running', filesTouched: 1 });
+  assert.equal(impl.stage, 'implement');
+  assert.equal(impl.stageIndex, 1);
+  assert.equal(impl.editRounds, 1);
 
-    const list = await call(3, 'tools/list');
-    const tool = list.result.tools.find((t) => t.name === 'report_progress');
-    assert.ok(tool);
-    assert.deepEqual(tool.inputSchema, {
-      type: 'object',
-      required: ['percent'],
-      properties: {
-        percent: { type: 'integer', minimum: 0, maximum: 100 },
-        stage: { type: 'string', maxLength: 120 }
-      }
-    });
+  const verifyFail = deriveExecutionPhase([
+    { kind: 'file', title: 'edit: src/app.ts' },
+    { kind: 'command', title: 'npm test', status: 'failed', exitCode: 1 }
+  ], { status: 'running', filesTouched: 1 });
+  assert.equal(verifyFail.stage, 'verify');
+  assert.equal(verifyFail.stageIndex, 2);
+  assert.equal(verifyFail.verifyState, 'failed');
 
-    const ok = await call(4, 'tools/call', {
-      name: 'report_progress',
-      arguments: { percent: 45, stage: '编写单测' }
-    });
-    assert.ok(!ok.result.isError);
-    assert.equal(ok.result.content[0].type, 'text');
-    assert.ok(ok.result.content[0].text.includes('45%'));
-    assert.ok(ok.result.content[0].text.includes('编写单测'));
-
-    const over = await call(5, 'tools/call', {
-      name: 'report_progress',
-      arguments: { percent: 150 }
-    });
-    assert.equal(over.result.isError, true);
-    assert.equal(over.result.content[0].type, 'text');
-
-    const negative = await call(6, 'tools/call', {
-      name: 'report_progress',
-      arguments: { percent: -1 }
-    });
-    assert.equal(negative.result.isError, true);
-
-    const nonInt = await call(7, 'tools/call', {
-      name: 'report_progress',
-      arguments: { percent: 50.5 }
-    });
-    assert.equal(nonInt.result.isError, true);
-
-    const missing = await call(8, 'tools/call', {
-      name: 'report_progress',
-      arguments: {}
-    });
-    assert.equal(missing.result.isError, true);
-  } finally {
-    child.kill('SIGTERM');
-  }
+  const secondRound = deriveExecutionPhase([
+    { kind: 'file', title: 'edit: src/app.ts' },
+    { kind: 'command', title: 'npm test', status: 'failed', exitCode: 1 },
+    { kind: 'file', title: 'edit: src/app.ts' },
+    { kind: 'command', title: 'npm test', status: 'completed', exitCode: 0 }
+  ], { status: 'completed', filesTouched: 1 });
+  assert.equal(secondRound.stage, 'finalize');
+  assert.equal(secondRound.stageIndex, 3);
+  assert.equal(secondRound.verifyState, 'passed');
+  assert.equal(secondRound.editRounds, 2);
 });
 
-test('store 的 injectProgressHint 默认关闭并持久化布尔值（FIX-16）', () => {
-  assert.equal(DEFAULT_SETTINGS.injectProgressHint, false);
-  assert.equal(sanitizeSettings({}).injectProgressHint, false);
-  assert.equal(sanitizeSettings({ injectProgressHint: false }).injectProgressHint, false);
-  assert.equal(sanitizeSettings({ injectProgressHint: true }).injectProgressHint, true);
-  assert.equal(sanitizeSettings({ injectProgressHint: 'true' }).injectProgressHint, false);
-
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-settings-'));
-  try {
-    const store = createStore(tmp);
-    assert.equal(store.loadSettings().injectProgressHint, false);
-    const on = store.saveSettings({ injectProgressHint: true });
-    assert.equal(on.injectProgressHint, true);
-    assert.equal(createStore(tmp).loadSettings().injectProgressHint, true);
-    const off = store.saveSettings({ injectProgressHint: false });
-    assert.equal(off.injectProgressHint, false);
-    assert.equal(createStore(tmp).loadSettings().injectProgressHint, false);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+test('OpenCode 解析器提取 reasoning 作为实时意图摘要且不污染步骤计数', () => {
+  const parsed = parseOpenCodeSession(
+    { id: 'ses_reason_1', title: '前端集成', directory: '/tmp/proj', time_created: 1000, time_updated: 5000, time_busy: 5000, time_idle: 0 },
+    [{ id: 'm1', type: 'assistant', time_created: 1100, data: JSON.stringify({ time: { created: 1100 } }) }],
+    [
+      { id: 'p1', message_id: 'm1', type: 'reasoning', time_created: 1200, data: JSON.stringify({ text: 'Now let me inspect PROTOCOL.md error codes and verify response format.' }) },
+      { id: 'p2', message_id: 'm1', type: 'tool', time_created: 1300, data: JSON.stringify({ name: 'shell', state: { status: 'completed', input: { command: 'sed -n 1,50p PROTOCOL.md' } } }) }
+    ],
+    { active: true }
+  );
+  assert.equal(parsed.summary.steps, 1);
+  assert.equal(parsed.summary.phaseState.stage, 'explore');
+  assert.equal(parsed.summary.phaseState.currentIntent, 'Now let me inspect PROTOCOL.md error codes and verify response format.');
+  assert.equal(cleanIntentSnippet(''), '');
 });
 
-test('派发时仅向 runner 注入提示词，命令草稿与任务标题保留原始输入，且设置可关闭注入', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-inject-'));
+test('派发时始终保留用户原文（不注入进度提示），且 app_get_state 不再暴露 progressMcpPath', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-clean-dispatch-'));
   const calls = [];
-  let turns = [{ id: 't1', status: 'running' }];
-  let active = true;
   const threadId = '11111111-2222-3333-4444-555555555555';
   const fakeRunner = {
     id: 'codex',
     label: 'codex',
-    capabilities: { steer: true, queue: true, stop: false, teamMode: true, model: true },
+    capabilities: { steer: true, queue: true, stop: false, teamMode: true, model: true, worktree: true },
     exists: () => true,
-    isActive: () => active,
-    list: () => [],
-    detail: () => ({ summary: { cwd: fs.realpathSync(tmp) }, turns }),
+    isActive: () => false,
+    list: () => [{
+      id: 'local-cli-session-1',
+      runner: 'codex',
+      cwd: fs.realpathSync(tmp),
+      project: path.basename(tmp),
+      title: '终端直跑任务',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      lastEventAt: new Date().toISOString(),
+      elapsedMs: 1000,
+      progress: null,
+      turns: 1,
+      counts: { commands: 1, failedCommands: 0, fileChanges: 0, mcp: 0, web: 0, messages: 0, subagents: 0, filesTouched: 0 },
+      tokens: { input: 0, cached: 0, output: 0, total: 0 },
+      context: null,
+      compactions: 0,
+      lastActivity: 'cat README.md'
+    }],
+    detail: (id) => ({
+      summary: { id, runner: 'codex', cwd: fs.realpathSync(tmp), title: '终端直跑任务', status: 'running', counts: { commands: 0, failedCommands: 0, fileChanges: 0, mcp: 0, web: 0, messages: 0, subagents: 0, filesTouched: 0 }, tokens: { input: 0, cached: 0, output: 0, total: 0 } },
+      turns: [{ id: 't1', status: 'running' }],
+      files: [],
+      items: [],
+      promptSeq: 0,
+      omittedBefore: 0,
+      lastSeq: 0
+    }),
     item: () => null,
     previewFile: () => null,
     validateId: () => true,
     async startThread(params) {
       calls.push({ kind: 'start', params });
-      // 故意返回带提示词截断的 title，验证 tasks.title 不使用被污染的标题
       return { id: threadId, turn: 't1', pid: 999999, title: params.text.slice(0, 20) };
     },
     async continueThread(params) {
@@ -564,78 +546,105 @@ test('派发时仅向 runner 注入提示词，命令草稿与任务标题保留
     dataDir: tmp,
     defaultCwd: tmp,
     env: isolatedEnv(tmp),
-    runners: { codex: fakeRunner, opencode: fakeRunner, pi: fakeRunner },
+    runners: { codex: fakeRunner, opencode: { ...fakeRunner, id: 'opencode', list: () => [] }, pi: { ...fakeRunner, id: 'pi', list: () => [] } },
     dispatches: () => ({ codex: new Map(), opencode: new Map(), pi: new Map() })
   });
 
   try {
-    // 1. 开启 injectProgressHint 后：dispatch_agent_task(new) 注入提示词，但标题与 commands.text 保持原文
-    await handleToolCall('app_save_settings', { settings: { injectProgressHint: true } }, ctx);
-    const prompt1 = '实现三层进度体系';
+    // 1. app_get_state 不再返回废弃的 progressMcpPath 与 injectProgressHint
+    const st = await handleToolCall('app_get_state', {}, ctx);
+    assert.equal(st.structuredContent.progressMcpPath, undefined);
+    assert.equal(DEFAULT_SETTINGS.injectProgressHint, undefined);
+    assert.equal(sanitizeSettings({ injectProgressHint: true }).injectProgressHint, undefined);
+
+    // 2. 默认仅展示 AGY 派活，但显式 onlyDispatched=false 时可包含本机任务，且查详情不受白名单拦截
+    const listRes = await handleToolCall('app_list_sessions', { onlyDispatched: false }, ctx);
+    assert.ok(listRes.structuredContent.sessions.some((s) => s.id === 'local-cli-session-1' && s.dispatchedBy === 'local'));
+    const detailRes = await handleToolCall('app_get_session', { runner: 'codex', id: 'local-cli-session-1' }, ctx);
+    assert.ok(!detailRes.isError);
+    assert.equal(detailRes.structuredContent.summary.id, 'local-cli-session-1');
+
+    // 3. 同目录并发检测能发现本机正在运行的任务，并支持 queued_cwd 串行排队与撤回
+    const conflictRes = await handleToolCall('app_check_cwd_conflicts', { cwd: tmp }, ctx);
+    assert.equal(conflictRes.structuredContent.conflicts.length, 1);
+    assert.equal(conflictRes.structuredContent.conflicts[0].id, 'local-cli-session-1');
+
+    const queuedKey = crypto.randomUUID();
+    const queuedRes = await handleToolCall('app_send_command', {
+      key: queuedKey,
+      runner: 'codex',
+      action: 'new',
+      cwd: tmp,
+      text: '等前一个任务跑完再执行',
+      mode: 'solo',
+      options: { conflictPolicy: 'queue' }
+    }, ctx);
+    assert.equal(queuedRes.structuredContent.state, 'queued_cwd');
+    assert.equal(calls.length, 0);
+    const listWithQueue = await handleToolCall('app_list_sessions', {}, ctx);
+    assert.equal(listWithQueue.structuredContent.queuedTasks.length, 1);
+    await handleToolCall('app_withdraw_queued', { key: queuedKey }, ctx);
+    assert.equal(ctx.controls.listQueuedCwdTasks().length, 0);
+
+    // 4. 正常派发时保留用户原文，绝不追加进度提示词
+    const prompt1 = '重构状态机';
     const r1 = await handleToolCall('dispatch_agent_task', { runner: 'codex', prompt: prompt1 }, ctx);
     assert.ok(!r1.isError);
-    assert.equal(calls[0].kind, 'start');
-    assert.equal(calls[0].params.text, `${prompt1}\n${PROGRESS_HINT_PROMPT}`);
-    assert.ok(r1.content[0].text.includes('附加进度汇报提示'));
-    assert.equal(ctx.controls.tasks('codex').get(threadId), taskTitle(prompt1));
-    assert.equal(ctx.controls.tasks('codex').get(threadId), prompt1);
-
-    // 2. queue：排队展示草稿保留原文；真正投递时再注入
-    const queueKey = crypto.randomUUID();
-    const prompt2 = '下一轮原文';
-    await ctx.controls.send({
-      key: queueKey,
-      runner: 'codex',
-      id: threadId,
-      action: 'queue',
-      turn: 't1',
-      text: prompt2,
-      mode: 'solo'
-    });
-    assert.equal(ctx.controls.state('codex', threadId, fakeRunner.detail(threadId)).pending.text, prompt2);
-    turns = [{ id: 't1', status: 'completed' }];
-    active = false;
-    await ctx.controls.tick();
-    const queuedCall = calls.find((c) => c.kind === 'continue');
-    assert.ok(queuedCall);
-    assert.equal(queuedCall.params.text, `${prompt2}\n${PROGRESS_HINT_PROMPT}`);
-
-    // 3. 关闭设置后不再注入
-    ctx.store.saveSettings({ injectProgressHint: false });
-    const prompt3 = '关闭注入后的原文';
-    const r3 = await handleToolCall('dispatch_agent_task', { runner: 'codex', prompt: prompt3 }, ctx);
-    assert.ok(!r3.isError);
-    const starts = calls.filter((c) => c.kind === 'start');
-    assert.equal(starts.at(-1).params.text, prompt3);
-
-    // 4. 所有持久化命令文本都保留用户原文，不含进度提示词
-    const db = new DatabaseSync(path.join(tmp, 'dispatch.sqlite'), { readOnly: true });
-    try {
-      const texts = db.prepare('SELECT text FROM commands ORDER BY stamp ASC, rowid ASC').all().map((row) => row.text);
-      assert.deepEqual(texts, [prompt1, prompt2, prompt3]);
-      for (const text of texts) assert.ok(!text.includes('[progress:'));
-    } finally {
-      db.close();
-    }
+    assert.equal(calls[0].params.text, prompt1);
+    assert.ok(!calls[0].params.text.includes('[progress:'));
   } finally {
     ctx.controls.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test('app_get_state 返回内置 progress-mcp.mjs 的绝对路径', async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-state-'));
-  const ctx = createRuntime({ dataDir: tmp, defaultCwd: tmp, env: isolatedEnv(tmp) });
+test('Git Worktree 具名分支隔离：创建、巡检、安全合并、冲突回滚与未合并保护清理', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-wt-repo-'));
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-wt-data-'));
+  const git = (dir, args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   try {
-    const res = await handleToolCall('app_get_state', {}, ctx);
-    const mcpPath = res.structuredContent.progressMcpPath;
-    assert.ok(path.isAbsolute(mcpPath));
-    assert.ok(mcpPath.endsWith('progress-mcp.mjs'));
-    assert.ok(fs.existsSync(mcpPath));
-    assert.ok('legacyProgressCleanup' in res.structuredContent);
+    git(root, ['init']);
+    git(root, ['config', 'user.email', 'test@example.com']);
+    git(root, ['config', 'user.name', 'Test User']);
+    fs.writeFileSync(path.join(root, 'a.txt'), 'line1\n');
+    git(root, ['add', 'a.txt']);
+    git(root, ['commit', '-m', 'init']);
+
+    // 1. 正常创建具名分支、修改、巡检、合并与清理
+    const wt1 = createTaskWorktree(root, dataDir, 'task1', 'opencode');
+    assert.ok(wt1.branchName.startsWith('agy/opencode-task1-'));
+    fs.writeFileSync(path.join(wt1.worktreePath, 'b.txt'), 'from worktree\n');
+    const st1 = inspectTaskWorktree(root, wt1.worktreePath, wt1.branchName, wt1.baseBranch);
+    assert.equal(st1.exists, true);
+    assert.equal(st1.dirtyCount, 1);
+    // 非 force 清理未合并改动时拒绝
+    const guard = removeTaskWorktree(root, wt1.worktreePath, { branchName: wt1.branchName, force: false });
+    assert.equal(guard.ok, false);
+    assert.equal(guard.needsConfirm, true);
+
+    const merged = mergeTaskWorktree(root, wt1.worktreePath, wt1.branchName);
+    assert.equal(merged.ok, true);
+    assert.equal(fs.readFileSync(path.join(root, 'b.txt'), 'utf8'), 'from worktree\n');
+    const cleaned = removeTaskWorktree(root, wt1.worktreePath, { branchName: wt1.branchName, force: true });
+    assert.equal(cleaned.removed, true);
+
+    // 2. 冲突场景：主分支与 worktree 改同一行，合并自动 abort 且不污染主分支
+    const wt2 = createTaskWorktree(root, dataDir, 'task2', 'codex');
+    fs.writeFileSync(path.join(wt2.worktreePath, 'a.txt'), 'wt2-change\n');
+    fs.writeFileSync(path.join(root, 'a.txt'), 'main-change\n');
+    git(root, ['add', 'a.txt']);
+    git(root, ['commit', '-m', 'main change']);
+
+    const conflict = mergeTaskWorktree(root, wt2.worktreePath, wt2.branchName);
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.conflict, true);
+    assert.ok(conflict.conflictFiles.includes('a.txt'));
+    assert.equal(git(root, ['status', '--porcelain']), '');
+    assert.equal(fs.readFileSync(path.join(root, 'a.txt'), 'utf8'), 'main-change\n');
+    removeTaskWorktree(root, wt2.worktreePath, { branchName: wt2.branchName, force: true });
   } finally {
-    ctx.controls.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
 

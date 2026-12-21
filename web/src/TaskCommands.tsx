@@ -125,6 +125,8 @@ function Editor({ app, t, id, runner, runners = [], defaultRunner = 'codex', con
   const [error, setError] = useState('');
   const [showAdv, setShowAdv] = useState(false);
   const [modelCatalog, setModelCatalog] = useState<{ defaultModel: string; models: string[] }>({ defaultModel: '', models: [] });
+  const [conflictInfo, setConflictInfo] = useState<{ isGitRepo: boolean; conflicts: { runner: RunnerId; id: string; title: string }[] }>({ isGitRepo: true, conflicts: [] });
+  const [conflictPolicy, setConflictPolicy] = useState<'worktree' | 'queue' | 'force'>('worktree');
   const lock = useRef(false);
   const area = useRef<HTMLTextAreaElement>(null);
   const inputId = useId();
@@ -142,6 +144,28 @@ function Editor({ app, t, id, runner, runners = [], defaultRunner = 'codex', con
     return () => { alive = false; };
   }, [app, activeRunner]);
 
+  useEffect(() => {
+    if (id || !draft.cwd.trim()) {
+      setConflictInfo({ isGitRepo: true, conflicts: [] });
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      void callTool<{ isGitRepo?: boolean; conflicts?: { runner: RunnerId; id: string; title: string }[] }>(
+        app, 'app_check_cwd_conflicts', { cwd: draft.cwd.trim() }
+      ).then((res) => {
+        if (!alive) return;
+        const list = res.conflicts || [];
+        const isGitRepo = res.isGitRepo !== false;
+        setConflictInfo({ isGitRepo, conflicts: list });
+        if (list.length > 0) {
+          setConflictPolicy(isGitRepo ? 'worktree' : 'queue');
+        }
+      }).catch(() => { /* ignore */ });
+    }, 220);
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [app, id, draft.cwd]);
+
   const runnerInfo = runners.find((r) => r.id === activeRunner);
   const unavailable = Boolean(runnerInfo && !runnerInfo.available);
 
@@ -153,17 +177,17 @@ function Editor({ app, t, id, runner, runners = [], defaultRunner = 'codex', con
     try {
       const options: Record<string, unknown> = {};
       if (draft.model.trim()) options.model = draft.model.trim();
-      if (activeRunner === 'opencode') {
-        if (draft.agent.trim()) options.agent = draft.agent.trim();
-        if (draft.worktree) options.worktree = true;
-      } else if (activeRunner === 'pi') {
-        if (draft.thinking) options.thinking = draft.thinking;
-      }
+      if (activeRunner === 'opencode' && draft.agent.trim()) options.agent = draft.agent.trim();
+      if (activeRunner === 'pi' && draft.thinking) options.thinking = draft.thinking;
+      const hasConflicts = !id && conflictInfo.conflicts.length > 0;
+      const useWorktree = !id && (draft.worktree || (hasConflicts && conflictPolicy === 'worktree' && conflictInfo.isGitRepo));
+      if (useWorktree) options.worktree = true;
+      if (hasConflicts && !useWorktree) options.conflictPolicy = conflictPolicy;
       const res = await callTool<{ runner: RunnerId; id: string; state: string }>(app, 'app_send_command', {
         key: draft.key, runner: activeRunner, id, action, turn: control?.turn || '',
         cwd: draft.cwd, text: draft.text, mode: activeRunner === 'codex' ? draft.mode : 'solo', options
       });
-      reset(); setEditing(false); done(`${res.runner}:${res.id}`);
+      reset(); setEditing(false); done(res.id ? `${res.runner}:${res.id}` : '');
     } catch (e) { setError(String((e as Error).message)); }
     finally { setBusy(false); lock.current = false; }
   };
@@ -248,6 +272,35 @@ function Editor({ app, t, id, runner, runners = [], defaultRunner = 'codex', con
           }} />
         {!id && <ProjectField cwd={draft.cwd} projects={projects || []} t={t}
           onChange={(p) => { change({ cwd: p }); setError(''); }} />}
+        {!id && conflictInfo.conflicts.length > 0 && (
+          <div className="conflict-banner" role="status">
+            <div className="conflict-head">
+              <CircleAlert size={14} />
+              <span>{t('cwdConflictTitle', { n: conflictInfo.conflicts.length })}</span>
+            </div>
+            <ul className="conflict-list">
+              {conflictInfo.conflicts.slice(0, 3).map((c) => (
+                <li key={`${c.runner}:${c.id}`}><strong>[{c.runner}]</strong> {c.title}</li>
+              ))}
+            </ul>
+            <div className="conflict-policies" role="radiogroup">
+              {conflictInfo.isGitRepo && (
+                <label className={conflictPolicy === 'worktree' ? 'on' : ''}>
+                  <input type="radio" name="conflictPolicy" checked={conflictPolicy === 'worktree'} onChange={() => setConflictPolicy('worktree')} />
+                  <span>{t('policyWorktree')}</span>
+                </label>
+              )}
+              <label className={conflictPolicy === 'queue' ? 'on' : ''}>
+                <input type="radio" name="conflictPolicy" checked={conflictPolicy === 'queue'} onChange={() => setConflictPolicy('queue')} />
+                <span>{t('policyQueue')}</span>
+              </label>
+              <label className={conflictPolicy === 'force' ? 'on' : ''}>
+                <input type="radio" name="conflictPolicy" checked={conflictPolicy === 'force'} onChange={() => setConflictPolicy('force')} />
+                <span>{t('policyForce')}</span>
+              </label>
+            </div>
+          </div>
+        )}
         {activeRunner === 'codex' && action !== 'steer' && <TeamOptions value={draft.mode} onChange={(mode) => change({ mode })} t={t} />}
         <div className="advanced-opts">
           <button type="button" className="link adv-toggle" onClick={() => setShowAdv((v) => !v)}>
@@ -261,14 +314,14 @@ function Editor({ app, t, id, runner, runners = [], defaultRunner = 'codex', con
             <datalist id={modelListId}>
               {modelCatalog.models.map((m) => <option key={m} value={m} />)}
             </datalist>
-            {activeRunner === 'opencode' && <>
+            {activeRunner === 'opencode' && (
               <input aria-label={t('optAgent')} placeholder={t('optAgent')} value={draft.agent}
                 onChange={(e) => change({ agent: e.target.value })} />
-              {!id && <label className="adv-check">
-                <input type="checkbox" checked={draft.worktree} onChange={(e) => change({ worktree: e.target.checked })} />
-                <span>{t('optWorktree')}</span>
-              </label>}
-            </>}
+            )}
+            {!id && <label className="adv-check">
+              <input type="checkbox" checked={draft.worktree} onChange={(e) => change({ worktree: e.target.checked })} />
+              <span>{t('optWorktree')}</span>
+            </label>}
             {activeRunner === 'pi' && <div className="command-row">
               <span>{t('optThinking')}</span>
               <Select label={t('optThinking')} value={draft.thinking} onChange={(v) => change({ thinking: v })}

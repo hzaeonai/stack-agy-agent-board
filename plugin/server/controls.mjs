@@ -2,14 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { taskTitle } from './codex-sessions.mjs';
-import { appendProgressHint } from './progress.mjs';
-import { isValidRunner } from './runners/registry.mjs';
+import { isValidRunner, RUNNER_IDS } from './runners/registry.mjs';
 import { createTaskStore } from './task-store.mjs';
 import {
   createTaskWorktree,
   evaluateApproval,
+  inspectTaskWorktree,
+  isGitRepository,
   isProcessAlive,
   killProcessGroup,
+  mergeTaskWorktree,
+  removeTaskWorktree,
   resolveSecurityConfig,
   validateAllowedCwd
 } from './security.mjs';
@@ -84,9 +87,118 @@ export function createControls({
   // 兼容旧版 dispatch.sqlite 增量列
   for (const sql of [
     "ALTER TABLE tasks ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE tasks ADD COLUMN worktree_branch TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE tasks ADD COLUMN base_cwd TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE commands ADD COLUMN receipt TEXT NOT NULL DEFAULT 'confirmed'"
   ]) {
     try { db.exec(sql); } catch { /* column already exists */ }
+  }
+
+  function normRealpath(p) {
+    if (!p || typeof p !== 'string') return '';
+    try { return fs.realpathSync(p); } catch { return path.resolve(p); }
+  }
+
+  function pathsOverlap(a, b) {
+    if (!a || !b) return false;
+    const ra = normRealpath(a);
+    const rb = normRealpath(b);
+    if (ra === rb) return true;
+    const relAB = path.relative(ra, rb);
+    const relBA = path.relative(rb, ra);
+    return (Boolean(relAB) && !relAB.startsWith('..') && !path.isAbsolute(relAB))
+      || (Boolean(relBA) && !relBA.startsWith('..') && !path.isAbsolute(relBA));
+  }
+
+  function checkCwdConflicts(targetCwd) {
+    const resolved = normRealpath(targetCwd || defaultCwd);
+    const gitRepo = isGitRepository(resolved);
+    const conflicts = [];
+    const seen = new Set();
+    const worktreeRoot = normRealpath(path.join(dataDir, 'worktrees'));
+
+    for (const r of RUNNER_IDS) {
+      const drv = runners[r];
+      if (!drv?.list) continue;
+      let list = [];
+      try { list = drv.list({ days: 2, onlyDispatched: false }) || []; } catch { list = []; }
+      for (const s of list) {
+        if (s.status !== 'running' && !drv.isActive?.(s.id)) continue;
+        const stored = taskStore.getSession(r, s.id);
+        const effCwd = s.cwd || stored?.cwd || '';
+        if (!effCwd) continue;
+        const normEff = normRealpath(effCwd);
+        // 独立 worktree 内的任务不会与主目录冲突
+        if (stored?.worktree_path && normRealpath(stored.worktree_path) === normEff) continue;
+        if (normEff.startsWith(worktreeRoot + path.sep)) continue;
+        if (pathsOverlap(resolved, normEff)) {
+          const k = `${r}:${s.id}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          conflicts.push({
+            runner: r,
+            id: s.id,
+            title: s.title || stored?.title || '(运行中任务)',
+            cwd: effCwd,
+            startedAt: s.startedAt || ''
+          });
+        }
+      }
+    }
+    return { targetCwd: resolved, isGitRepo: gitRepo, conflicts };
+  }
+
+  function listQueuedCwdTasks() {
+    return db.prepare("SELECT key, runner, cwd, text, mode, options, stamp FROM commands WHERE state='queued_cwd' ORDER BY stamp ASC, rowid ASC").all()
+      .map((r) => ({
+        key: r.key,
+        runner: r.runner,
+        cwd: r.cwd,
+        project: path.basename((r.cwd || '').replace(/\/+$/, '')) || r.cwd,
+        title: taskTitle(r.text),
+        text: r.text,
+        mode: r.mode,
+        createdAt: new Date(r.stamp).toISOString()
+      }));
+  }
+
+  function withdrawQueued(key) {
+    const row = get(key);
+    if (!row || row.state !== 'queued_cwd') throw Error('排队任务已启动或不存在。');
+    db.prepare("UPDATE commands SET state='withdrawn' WHERE key=? AND state='queued_cwd'").run(key);
+    return { ok: true, key, text: row.text, cwd: row.cwd, runner: row.runner };
+  }
+
+  function getTaskWorktreeMeta(runner, id) {
+    const taskRow = db.prepare('SELECT cwd, worktree_path, worktree_branch, base_cwd FROM tasks WHERE runner=? AND id=?').get(runner, id);
+    const stored = taskStore.getSession(runner, id);
+    const worktreePath = taskRow?.worktree_path || stored?.worktree_path || '';
+    const worktreeBranch = taskRow?.worktree_branch || stored?.worktree_branch || '';
+    const baseCwd = taskRow?.base_cwd || stored?.base_cwd || '';
+    return { worktreePath, worktreeBranch, baseCwd };
+  }
+
+  function worktreeAction({ runner, id, action = 'status', force = false }) {
+    const meta = getTaskWorktreeMeta(runner, id);
+    if (!meta.worktreePath) {
+      return { ok: false, exists: false, message: '该任务未在独立 Git Worktree 中运行。' };
+    }
+    const repoDir = meta.baseCwd || defaultCwd;
+    if (action === 'status') {
+      return { ok: true, ...inspectTaskWorktree(repoDir, meta.worktreePath, meta.worktreeBranch), baseCwd: repoDir };
+    }
+    if (action === 'merge') {
+      return mergeTaskWorktree(repoDir, meta.worktreePath, meta.worktreeBranch);
+    }
+    if (action === 'cleanup') {
+      const res = removeTaskWorktree(repoDir, meta.worktreePath, { branchName: meta.worktreeBranch, force: Boolean(force) });
+      if (res.removed) {
+        db.prepare("UPDATE tasks SET worktree_path='', worktree_branch='' WHERE runner=? AND id=?").run(runner, id);
+        taskStore.upsertSessionMeta(runner, id, { worktreePath: '', worktreeBranch: '' }, 'event');
+      }
+      return res;
+    }
+    return { ok: false, message: `不支持的 Worktree 操作：${String(action)}` };
   }
 
   function projectDir(input, fallback = '') {
@@ -300,16 +412,18 @@ export function createControls({
     let id = cmd.thread;
     let sendingTurn = false;
     const options = parseOptions(cmd.options);
-    // 只在交给底层 runner 的指令上注入进度提示；commands.text 与 tasks.title 始终保留用户原文。
-    const execText = appendProgressHint(cmd.text, Boolean(getInjectProgressHint()));
+    const execText = cmd.text;
     let execCwd = cmd.cwd;
     let worktreePath = '';
+    let worktreeBranch = '';
+    const baseCwd = cmd.cwd;
 
-    // FIX-05: 三端通用 worktree 隔离
+    // FIX-05: 三端通用 git worktree 具名分支隔离
     if (cmd.action === 'new' && options.worktree && !drv.handlesOwnWorktree) {
-      const wt = createTaskWorktree(cmd.cwd, dataDir, cmd.key);
+      const wt = createTaskWorktree(cmd.cwd, dataDir, cmd.key, cmd.runner);
       execCwd = wt.worktreePath;
       worktreePath = wt.worktreePath;
+      worktreeBranch = wt.branchName;
     }
 
     try {
@@ -325,8 +439,8 @@ export function createControls({
         try {
           db.prepare('UPDATE commands SET thread=?,pid=?,receipt=?,state=?,turn=?,error=? WHERE key=?')
             .run(id, res.pid || null, rcpt, cmdState, res.turn || '', rcpt === 'assumed' ? '回执待事件对账确认' : null, cmd.key);
-          db.prepare('INSERT OR REPLACE INTO tasks(runner,id,title,cwd,worktree_path,created_at) VALUES(?,?,?,?,?,?)').run(
-            cmd.runner, id, taskTitle(cmd.text), execCwd, worktreePath, Date.now()
+          db.prepare('INSERT OR REPLACE INTO tasks(runner,id,title,cwd,worktree_path,worktree_branch,base_cwd,created_at) VALUES(?,?,?,?,?,?,?,?)').run(
+            cmd.runner, id, taskTitle(cmd.text), execCwd, worktreePath, worktreeBranch, worktreePath ? baseCwd : '', Date.now()
           );
           db.exec('COMMIT');
         } catch (e) { db.exec('ROLLBACK'); throw Object.assign(e, { uncertain: true }); }
@@ -344,7 +458,9 @@ export function createControls({
               pid: res.pid || null,
               pgid: res.pgid || res.pid || null,
               procComm: res.procComm || cmd.runner,
-              worktreePath
+              worktreePath,
+              worktreeBranch,
+              baseCwd: worktreePath ? baseCwd : ''
             }
           }, 'event');
           if (res.turn) {
@@ -359,7 +475,9 @@ export function createControls({
             pid: res.pid || null,
             pgid: res.pgid || res.pid || null,
             procComm: res.procComm || cmd.runner,
-            worktreePath
+            worktreePath,
+            worktreeBranch,
+            baseCwd: worktreePath ? baseCwd : ''
           }, 'backfill');
         }
       } else {
@@ -429,12 +547,19 @@ export function createControls({
     }
 
     if (old) db.prepare("DELETE FROM commands WHERE key=? AND state='failed'").run(key);
+    // 同目录并发串行排队策略：当显式请求 conflictPolicy='queue' 且同目录已有运行中任务时，进入 queued_cwd 队列
+    const shouldQueueCwd = action === 'new' && !options?.worktree && options?.conflictPolicy === 'queue'
+      && checkCwdConflicts(cwd).conflicts.length > 0;
+    const initState = shouldQueueCwd ? 'queued_cwd' : (action === 'queue' ? 'queued' : 'sending');
     try {
       db.prepare('INSERT INTO commands(key,runner,thread,previous,action,cwd,text,mode,options,state,stamp) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
-        .run(key, runner, id || null, turn, action, cwd, text, mode, JSON.stringify(options || {}), action === 'queue' ? 'queued' : 'sending', Date.now());
+        .run(key, runner, id || null, turn, action, cwd, text, mode, JSON.stringify(options || {}), initState, Date.now());
     } catch (e) {
       if (/UNIQUE constraint/.test(e.message)) throw Error('已有待处理指令，请刷新后查看。');
       throw e;
+    }
+    if (shouldQueueCwd) {
+      return { runner, id: '', key, state: 'queued_cwd', receipt: 'queued_cwd', cwd };
     }
     return action === 'queue' ? receipt(get(key)) : deliver(get(key));
   }
@@ -502,6 +627,13 @@ export function createControls({
         try { await deliver(cmd); } catch { /* persisted */ }
       }
     }
+    for (const cmd of db.prepare("SELECT * FROM commands WHERE state='queued_cwd' ORDER BY stamp ASC, rowid ASC").all()) {
+      if (checkCwdConflicts(cmd.cwd).conflicts.length > 0) continue;
+      const claimed = db.prepare("UPDATE commands SET state='sending',stamp=? WHERE key=? AND state='queued_cwd'").run(Date.now(), cmd.key);
+      if (claimed.changes) {
+        try { await deliver(cmd); } catch { /* persisted */ }
+      }
+    }
     db.prepare("UPDATE commands SET state='uncertain',error=? WHERE state='sending' AND stamp<?")
       .run('执行器未返回明确回执，请核对日志后重新编辑。', Date.now() - 120000);
   }
@@ -514,6 +646,11 @@ export function createControls({
     taskStore,
     tasks,
     listTaskRows,
+    checkCwdConflicts,
+    listQueuedCwdTasks,
+    withdrawQueued,
+    getTaskWorktreeMeta,
+    worktreeAction,
     state,
     send,
     withdraw,

@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { clip, PREVIEW_CHARS, FULL_CHARS, STALE_MS, taskTitle } from '../codex-sessions.mjs';
 import { previewSessionFile, toPreviewState } from '../file-preview.mjs';
 import { scanWorkspaceFiles } from '../workspace-files.mjs';
-import { calcChecklistProgress, computeTokenMetrics, extractTextProgress } from '../progress.mjs';
+import { calcChecklistProgress, computeTokenMetrics, deriveExecutionPhase, extractTextProgress, summarizeChecklist } from '../progress.mjs';
 import { killProcessGroup } from '../security.mjs';
 import { loadPiContextLimits, lookupContextWindow, RUNNER_META, redactText, resolveBinary } from './registry.mjs';
 
@@ -323,6 +323,11 @@ export function parsePiJsonl(rawText, { file = '', size = 0, mtimeMs = 0, active
     lastEventAt: lastEventAt || (mtimeMs ? new Date(mtimeMs).toISOString() : ''),
     elapsedMs,
     progress: progress ?? (status === 'completed' ? 100 : null),
+    phaseState: deriveExecutionPhase(items, {
+      status,
+      filesTouched: counts.filesTouched,
+      currentIntent: ''
+    }),
     turns: turns.length,
     currentTurnStartedAt: turns.at(-1)?.startedAt || startedAt,
     counts,
@@ -554,14 +559,15 @@ export function createPiRunner({
     get dataSource() { return sessionsDir; },
     exists() { return fs.existsSync(sessionsDir); },
     isActive(id) { return Boolean(activeSessions.get(String(id || '').toLowerCase())?.isStreaming); },
-    list({ days = 3, dispatches, query = '', limit } = {}) {
+    list({ days = 3, dispatches, onlyDispatched = false, query = '', limit } = {}) {
       const files = listPiSessionFiles(sessionsDir, { days });
       const q = String(query || '').trim().toLowerCase();
       const out = [];
       for (const info of files) {
-        if (dispatches && !dispatches.has(info.id)) continue;
+        const isDispatched = Boolean(dispatches?.has(info.id));
+        if (dispatches && onlyDispatched && !isDispatched) continue;
         const parsed = loadFile(info);
-        const summary = { ...parsed.summary };
+        const summary = { ...parsed.summary, dispatchedBy: isDispatched ? 'antigravity' : 'local' };
         const customTitle = dispatches?.get(info.id);
         if (customTitle) summary.title = customTitle;
         if (q && !`${summary.title} ${summary.project} ${summary.cwd} ${summary.model} ${summary.id}`.toLowerCase().includes(q)) continue;

@@ -9,12 +9,12 @@ import type { FileTarget } from './FilePreview';
 import { TaskReader, type ReaderContent } from './TaskReader';
 import logo from '../../plugin/assets/logo.svg?inline';
 import {
-  AlertTriangle, Activity, Bot, Clock3, Folder, X, Gauge, ListChecks, ListTree, SlidersHorizontal, Route, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleDot, Copy, ExternalLink,
+  AlertTriangle, Activity, Bot, Clock3, Folder, GitBranch, X, Gauge, ListChecks, ListTree, SlidersHorizontal, Route, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleDot, Copy, ExternalLink,
   FileCode, Globe, Hash, Image as ImageIcon, Languages, Layers, MessageSquare, PauseCircle, Play, RefreshCw, Search, Settings as Gear,
-  Target, Terminal, User, Users, Wrench, XCircle, Zap
+  Sparkles, Target, Terminal, Trash2, User, Users, Wrench, XCircle, Zap
 } from 'lucide-react';
 import { makeT, pickLang, type Lang, type MsgKey, type T } from './i18n';
-import type { PermissionMode, RunnerFilter, RunnerId, RunnerInfo, SessionDetail, SessionSummary, Settings, Status, TimelineItem } from './types';
+import type { PermissionMode, QueuedTask, RunnerFilter, RunnerId, RunnerInfo, SessionDetail, SessionSummary, Settings, Status, TimelineItem } from './types';
 
 const RUNNER_LABELS: Record<RunnerId, string> = { codex: 'Codex', opencode: 'OpenCode', pi: 'Pi' };
 const RUNNER_FILTERS: RunnerFilter[] = ['all', 'codex', 'opencode', 'pi'];
@@ -132,8 +132,10 @@ function SessionCard({ s, active, onClick, now, t }: {
         <StatusBadge status={s.status} t={t} /></span>
       <span className="session-foot">
         <span className={`runner-badge r-${s.runner || 'codex'}`}>{RUNNER_LABELS[s.runner || 'codex']}</span>
+        {s.worktreeBranch && <span className="wt-pill" title={s.worktreeBranch}><GitBranch size={11} />WT</span>}
         <Folder size={12} /><span className="row-project">{s.project || '—'}</span>
-        {s.status === 'running' && s.progress != null && <span className="row-progress">{s.progress}%</span>}
+        {s.status === 'running' && (s.phaseState?.checklist ? <span className="row-progress">{s.phaseState.checklist.percent}%</span>
+          : s.progress != null && <span className="row-progress">{s.progress}%</span>)}
         <time>{relTime(s.lastEventAt, now, t)}</time></span>
     </button>
   );
@@ -383,6 +385,8 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
     } catch (e) { setPromptError(t('loadFail', { e: errText(e) })); }
   }, [app, detail, id, t]);
 
+  const [wtBusy, setWtBusy] = useState(false);
+
   useEffect(() => { if (tab === 'prompt' && info === 'request' && !promptError && prompt === null) void loadPrompt(); }, [tab, info, prompt, promptError, loadPrompt]);
 
   if (error && !detail) {
@@ -425,7 +429,31 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
     setFocusSeq(seq); setFilter(next); setFollow(seq === null && next !== 'failed'); setTab('timeline');
   };
   const copy = async (value: string) => notify((await copyText(value)) ? t('copied') : t('copyFail'));
-  const progress = s.progress;
+  const progress = s.phaseState?.checklist?.percent ?? s.progress;
+  const phaseState = s.phaseState;
+  const currentIntent = phaseState?.currentIntent || '';
+  const runWorktreeAction = async (action: 'merge' | 'cleanup', force = false) => {
+    if (wtBusy) return;
+    setWtBusy(true);
+    try {
+      const res = await callTool<{ ok?: boolean; needsConfirm?: boolean; message?: string }>(
+        app, 'app_worktree_action', { runner: s.runner, id: s.id, action, force }
+      );
+      if (res.needsConfirm && action === 'cleanup') {
+        if (window.confirm(res.message || '确认强制清理未合并的 Worktree？')) {
+          const forced = await callTool<{ message?: string }>(app, 'app_worktree_action', { runner: s.runner, id: s.id, action: 'cleanup', force: true });
+          notify(forced.message || t('worktreeCleanup'));
+        }
+      } else {
+        notify(res.message || 'OK');
+      }
+      void load(true);
+    } catch (e) {
+      notify(errText(e));
+    } finally {
+      setWtBusy(false);
+    }
+  };
   const fileName = (path: string) => path.split('/').at(-1) || path;
   const fileType = (value: string) => ({ add: t('fileAdd'), update: t('fileUpdate'), delete: t('fileDelete') })[value] || value;
   const recent = detail.items.filter(it => !isTurnMarker(it) && (it.kind !== 'agent' || it.title.trim() || it.preview.trim())).slice(-3).reverse();
@@ -486,21 +514,58 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
       {tab === 'overview' && (
         <div className="tab-body overview-body">
           {s.status === 'stale' && <p className="scope-note warning">{t('pausedHint')}</p>}
+          {detail.worktreeStatus?.exists && (
+            <div className="worktree-bar">
+              <div className="wt-bar-info">
+                <GitBranch size={14} />
+                <strong className="mono">{detail.worktreeStatus.branchName}</strong>
+                <span className="wt-meta">
+                  {detail.worktreeStatus.aheadCommits > 0 ? `+${detail.worktreeStatus.aheadCommits} commits` : ''}
+                  {detail.worktreeStatus.dirtyCount > 0 ? ` · ${detail.worktreeStatus.dirtyCount} 未提交` : ''}
+                </span>
+              </div>
+              {s.status !== 'running' && (
+                <div className="wt-bar-actions">
+                  <button type="button" className="btn small" disabled={wtBusy} onClick={() => void runWorktreeAction('merge')}>
+                    <GitBranch size={12} />{t('worktreeMerge')}
+                  </button>
+                  <button type="button" className="btn small subtle" disabled={wtBusy} onClick={() => void runWorktreeAction('cleanup')}>
+                    <Trash2 size={12} />{t('worktreeCleanup')}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           <div className="task-metrics">
             <section className="exec-hero" aria-labelledby="execution-metrics-heading">
               <div className="exec-hero-top">
                 <div className="exec-hero-title">
                   <h3 id="execution-metrics-heading"><Activity size={14}/>{t('executionMetrics')}</h3>
                 </div>
-                <button type="button" className="exec-progress-btn" onClick={() => openLog(progress == null ? 'step' : 'progress')}>
-                  <span className="exec-progress-label">{t('lastProgress')}</span>
-                  <strong className={progress == null && s.status !== 'running' ? 'no-value' : ''}>
-                    {progress != null ? `${progress}%` : s.status === 'running' ? `${t('st_running')} · ${s.steps ?? 0} ${t('executionSteps')}` : t('noReport')}
-                  </strong>
-                  <ChevronRight size={14}/>
+                <button type="button" className={`exec-progress-btn${progress == null ? ' is-pill' : ''}`} onClick={() => openLog(progress == null ? 'step' : 'progress')}>
+                  {progress != null ? (
+                    <>
+                      <span className="exec-progress-label">{t('lastProgress')}</span>
+                      <strong>
+                        {phaseState?.checklist
+                          ? `${phaseState.checklist.done}/${phaseState.checklist.total} · ${phaseState.checklist.percent}%`
+                          : `${progress}%`}
+                      </strong>
+                    </>
+                  ) : (
+                    <>
+                      {s.status === 'running' && <span className="exec-live-dot" aria-hidden="true" />}
+                      <strong className="no-value">
+                        {s.status === 'running'
+                          ? `${t('st_running')} · ${s.steps ?? 0} ${t('executionSteps')}`
+                          : `${t(`st_${s.status}` as MsgKey)} · ${s.steps ?? 0} ${t('executionSteps')}`}
+                      </strong>
+                    </>
+                  )}
+                  <ChevronRight size={13}/>
                 </button>
               </div>
-              {progress != null && (
+              {progress != null ? (
                 <div className="exec-bar-wrap" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
                   <div className="exec-bar">
                     <span className="exec-bar-fill" style={{ width: `${Math.max(2, progress)}%` }}/>
@@ -508,6 +573,10 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
                   <span className="exec-bar-bot" style={{ left: `${progress}%` }} aria-hidden="true">
                     <Bot size={14}/>
                   </span>
+                </div>
+              ) : s.status === 'running' && (
+                <div className="exec-bar-indeterminate" aria-label={t('st_running')}>
+                  <span className="exec-bar-shimmer" />
                 </div>
               )}
               <div className="exec-kpis">
@@ -569,7 +638,16 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
             openReply={trigger => openReader({ kind: 'reply', text: resultText, title: sessionTitle(s, t), truncated: s.finalTruncated }, trigger)}/>
             : waiting ? <p className="muted">{t('syncTurn')}</p> : <>
             {failure && <p className="bad">{t('taskError')} · {failure}</p>}
-            {s.lastAgentMessage ? <MarkdownText text={s.lastAgentMessage} openFile={openFile} /> : !activityText && !failure && <p className="muted">{t(s.status === 'completed' ? 'noFinal' : 'noActivity')}</p>}
+            {currentIntent && s.status === 'running' && !s.lastAgentMessage && (
+              <div className="intent-callout">
+                <div className="intent-callout-head">
+                  <Sparkles size={12} aria-hidden="true" />
+                  <span>{t('currentIntent')}</span>
+                </div>
+                <p className="intent-callout-body">{currentIntent}</p>
+              </div>
+            )}
+            {s.lastAgentMessage ? <MarkdownText text={s.lastAgentMessage} openFile={openFile} /> : !activityText && !currentIntent && !failure && <p className="muted">{t(s.status === 'completed' ? 'noFinal' : 'noActivity')}</p>}
             {activityText && <div className="reply-activity">
               <button type="button" onClick={() => openLog(!activityEvent && activityKind === 'command' ? 'command' : 'all', activityEvent?.seq)}>
                 <ActivityIcon size={14} aria-hidden="true"/>
@@ -673,15 +751,13 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
 }
 
 // ---------- 设置 ----------
-function SettingsPage({ settings, runners, progressMcpPath, hostedPane, t, onChange, onBack, notify }: {
+function SettingsPage({ settings, runners, hostedPane, t, onChange, onBack }: {
   settings: Settings | null;
   runners: RunnerInfo[];
-  progressMcpPath: string;
   hostedPane: boolean;
   t: T;
   onChange: (patch: Partial<Settings>) => void;
   onBack: () => void;
-  notify: (s: string) => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const pollOptions = settings && !POLL_OPTIONS.includes(settings.pollSec)
@@ -736,31 +812,6 @@ function SettingsPage({ settings, runners, progressMcpPath, hostedPane, t, onCha
             </div>
             <span className="badge">{settings.permissionMode}</span>
           </div>
-          <div className="settings-row">
-            <Activity size={17} aria-hidden="true" />
-            <div className="settings-label">
-              <h3>{t('injectProgressHint')}</h3>
-              <p>{t('injectProgressHintHelp')}</p>
-            </div>
-            <Toggle.Root className="switch" checked={settings.injectProgressHint}
-              onCheckedChange={v => onChange({ injectProgressHint: v })} aria-label={t('injectProgressHint')}>
-              <Toggle.Thumb />
-            </Toggle.Root>
-          </div>
-          <div className="settings-row settings-mcp-row">
-            <Terminal size={17} aria-hidden="true" />
-            <div className="settings-label">
-              <h3>{t('progressMcpTitle')}</h3>
-              <p>{t('progressMcpHelp')}</p>
-              <div className="mcp-snippet">
-                <code>{`node ${progressMcpPath || '<progress-mcp.mjs>'}`}</code>
-                <button type="button" className="btn small" onClick={async () => notify((await copyText(`node ${progressMcpPath}`)) ? t('copied') : t('copyFail'))}
-                  disabled={!progressMcpPath}>
-                  <Copy size={12} />{t('copy')}
-                </button>
-              </div>
-            </div>
-          </div>
           {runners.length > 0 && <div className="settings-row runner-status-row">
             <Terminal size={17} aria-hidden="true" />
             <div className="settings-label">
@@ -788,7 +839,7 @@ export function UI({ app, initial }: Props) {
   const [days, setDays] = useState(3);
   const [runnerFilter, setRunnerFilter] = useState<RunnerFilter>('all');
   const [runners, setRunners] = useState<RunnerInfo[]>([]);
-  const [progressMcpPath, setProgressMcpPath] = useState('');
+  const [queuedTasks, setQueuedTasks] = useState<QueuedTask[]>([]);
   const [defaultCwd, setDefaultCwd] = useState('');
   const [query, setQuery] = useState('');
   const [sessions, setSessions] = useState<SessionSummary[] | null>(null);
@@ -833,17 +884,16 @@ export function UI({ app, initial }: Props) {
   useEffect(() => {
     void (async () => {
       try {
-        const st = await callTool<{ settings: Settings; lang?: string; runners?: RunnerInfo[]; defaultCwd?: string; progressMcpPath?: string }>(app, 'app_get_state');
+        const st = await callTool<{ settings: Settings; lang?: string; runners?: RunnerInfo[]; defaultCwd?: string }>(app, 'app_get_state');
         setSettings(st.settings);
         if (st.lang) setServerLang(st.lang);
         if (st.runners) setRunners(st.runners);
         if (st.defaultCwd) setDefaultCwd(st.defaultCwd);
-        if (st.progressMcpPath) setProgressMcpPath(st.progressMcpPath);
         setDays(st.settings.days);
 
       } catch (e) {
         setError(errText(e));
-        setSettings({ version: 2, language: 'auto', days: 3, pollSec: 3, defaultRunner: 'codex', permissionMode: 'workspace', injectProgressHint: false });
+        setSettings({ version: 2, language: 'auto', days: 3, pollSec: 3, defaultRunner: 'codex', permissionMode: 'workspace' });
       }
     })();
   }, [app]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -859,9 +909,10 @@ export function UI({ app, initial }: Props) {
     const request = ++listRequest.current;
     if (!silent) setLoading(true);
     try {
-      const r = await callTool<{ sessions: SessionSummary[]; runners?: RunnerInfo[]; defaultCwd?: string }>(app, 'app_list_sessions', { days, runner: runnerFilter, query });
+      const r = await callTool<{ sessions: SessionSummary[]; queuedTasks?: QueuedTask[]; runners?: RunnerInfo[]; defaultCwd?: string }>(app, 'app_list_sessions', { days, runner: runnerFilter, query });
       if (request !== listRequest.current) return;
       setSessions(r.sessions);
+      setQueuedTasks(r.queuedTasks || []);
       if (r.runners) setRunners(r.runners);
       if (r.defaultCwd) setDefaultCwd(r.defaultCwd);
       setError('');
@@ -952,6 +1003,24 @@ export function UI({ app, initial }: Props) {
         {error && <div className="state danger">{t('loadFail', { e: error })}<button className="btn" onClick={() => void loadList()}>{t('retry')}</button></div>}
         {!sessions && !error && <div className="state muted"><RefreshCw size={14} className="spin" />{t('loading')}</div>}
         {sessions && rows.length === 0 && <div className="state muted">{t('empty')}{activeFilters && <button className="btn" onClick={() => { setQuery(''); setStatus('all'); setRunnerFilter('all'); }}>{t('resetFilters')}</button>}</div>}
+        {queuedTasks.map((qt) => (
+          <div key={qt.key} className="queued-card">
+            <div className="session-first">
+              <span className="session-title" title={qt.title}>{qt.title}</span>
+              <span className="badge st-idle">{t('queuedCwdBadge')}</span>
+            </div>
+            <div className="session-foot">
+              <span className={`runner-badge r-${qt.runner}`}>{RUNNER_LABELS[qt.runner]}</span>
+              <Folder size={12} /><span className="row-project">{qt.project || '—'}</span>
+              <button type="button" className="link withdraw-queued-btn" onClick={async () => {
+                try {
+                  await callTool(app, 'app_withdraw_queued', { key: qt.key });
+                  void loadList(true);
+                } catch (e) { notify(errText(e)); }
+              }}>{t('withdrawQueued')}</button>
+            </div>
+          </div>
+        ))}
         {rows.map((s) => {
           const k = makeKey(s);
           return <SessionCard key={k} s={s} active={k === chosen} now={now} t={t} onClick={() => pick(k)} />;
@@ -975,7 +1044,7 @@ export function UI({ app, initial }: Props) {
           <div className="split">{list}<section className="pane">{view}</section></div>
         )}
       </div>
-      {activePage === 'settings' && <SettingsPage settings={settings} runners={runners} progressMcpPath={progressMcpPath} hostedPane={hostedPane} t={t} notify={notify}
+      {activePage === 'settings' && <SettingsPage settings={settings} runners={runners} hostedPane={hostedPane} t={t}
         onChange={patch => void saveSettings(patch)}
         onBack={() => {
           returningFromSettings.current = true;

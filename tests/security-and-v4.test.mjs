@@ -8,7 +8,9 @@ import { createRuntime, getToolsList, handleToolCall, describeTask } from '../pl
 import { previewSessionFile, toPreviewState } from '../plugin/server/file-preview.mjs';
 import { scanWorkspaceFiles } from '../plugin/server/workspace-files.mjs';
 import { redactText } from '../plugin/server/redact.mjs';
-import { evaluateApproval, resolveSecurityConfig, validateAllowedCwd } from '../plugin/server/security.mjs';
+import { applyDynamicRoots, evaluateApproval, resolveSecurityConfig, validateAllowedCwd } from '../plugin/server/security.mjs';
+import { normalizeOpenCodeModelOptions } from '../plugin/server/runners/opencode.mjs';
+import { createCodexRunner } from '../plugin/server/runners/codex.mjs';
 import { createTaskStore } from '../plugin/server/task-store.mjs';
 
 test('FIX-01 & FIX-06: toPreviewState 适配 previewSessionFile 且强制脱敏与越界拦截', () => {
@@ -336,5 +338,56 @@ test('外部 CLI 强杀后超过 20s 无更新且无存活进程时，立即修�
   } finally {
     ctx.controls.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('UPGRADE: OpenCode variant 与 Codex effort 透传及动态 roots/list 白名单边界', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-roots-'));
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-roots-other-'));
+  try {
+    assert.deepEqual(normalizeOpenCodeModelOptions({ model: 'opencode-go/deepseek-v4.1-flash', thinking: 'max' }), {
+      baseModel: 'opencode-go/deepseek-v4.1-flash',
+      variant: 'max',
+      cliModel: 'opencode-go/deepseek-v4.1-flash#max',
+      modelRef: { providerID: 'opencode-go', modelID: 'deepseek-v4.1-flash' }
+    });
+    assert.deepEqual(normalizeOpenCodeModelOptions({ model: 'opencode-go/deepseek-v4.1-flash#high' }), {
+      baseModel: 'opencode-go/deepseek-v4.1-flash',
+      variant: 'high',
+      cliModel: 'opencode-go/deepseek-v4.1-flash#high',
+      modelRef: { providerID: 'opencode-go', modelID: 'deepseek-v4.1-flash' }
+    });
+
+    const calls = [];
+    const codex = createCodexRunner({
+      codexHome: dir,
+      client: {
+        status: { connected: true, lastError: '' },
+        async call(method, params) {
+          calls.push({ method, params });
+          if (method === 'thread/start') return { thread: { id: '00000000-0000-4000-8000-000000000001' } };
+          if (method === 'turn/start') return { turn: { id: 'turn-1' } };
+          return {};
+        },
+        close() {}
+      }
+    });
+    await codex.startThread({ cwd: dir, text: 'test', key: 'k1', options: { model: 'gpt-6.2-sol', thinking: 'high' } });
+    assert.equal(calls.find((c) => c.method === 'thread/start').params.effort, 'high');
+    assert.equal(calls.find((c) => c.method === 'turn/start').params.effort, 'high');
+
+    const dynamicSec = resolveSecurityConfig({}, dir);
+    assert.equal(dynamicSec.explicitRoots, false);
+    applyDynamicRoots(dynamicSec, [`file://${other}`, 'file:///', `file://${os.homedir()}`]);
+    assert.equal(validateAllowedCwd(other, dynamicSec), fs.realpathSync(other));
+    assert.throws(() => validateAllowedCwd('/', dynamicSec), /受限目录/);
+
+    const lockedSec = resolveSecurityConfig({ STACK_AGY_ALLOWED_ROOTS: dir }, dir);
+    assert.equal(lockedSec.explicitRoots, true);
+    applyDynamicRoots(lockedSec, [`file://${other}`]);
+    assert.throws(() => validateAllowedCwd(other, lockedSec), /白名单/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(other, { recursive: true, force: true });
   }
 });

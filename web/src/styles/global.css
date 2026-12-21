@@ -392,24 +392,62 @@ input[type=checkbox] { accent-color: var(--accent); }
 }
 .exec-progress-btn {
   display: inline-flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
   flex: none;
-  padding: 3px 8px;
-  border-radius: 8px;
-  transition: background .15s ease;
+  padding: 4px 10px;
+  border-radius: 999px;
+  transition: background .15s ease, border-color .15s ease;
 }
-.exec-progress-btn:hover { background: var(--accent-soft); }
+.exec-progress-btn.is-pill {
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.exec-progress-btn:hover { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 30%, var(--line)); }
 .exec-progress-label { font-size: 11px; color: var(--muted); }
 .exec-progress-btn strong {
-  font-size: 20px;
+  font-size: 16px;
   line-height: 1;
-  font-weight: 680;
-  letter-spacing: -.03em;
+  font-weight: 650;
+  letter-spacing: -.02em;
   font-variant-numeric: tabular-nums;
   color: var(--accent);
 }
-.exec-progress-btn strong.no-value { font-size: 12.5px; color: var(--muted); font-weight: 500; }
+.exec-progress-btn strong.no-value { font-size: 12px; color: var(--ink); font-weight: 500; }
+.exec-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
+  animation: exec-pulse 1.8s ease-in-out infinite;
+  flex-shrink: 0;
+}
+@keyframes exec-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .55; transform: scale(.86); }
+}
+.exec-bar-indeterminate {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 14%, var(--surface));
+  overflow: hidden;
+  margin: 2px 0 4px;
+}
+.exec-bar-shimmer {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 38%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 85%, #818cf8), transparent);
+  animation: exec-slide 1.9s cubic-bezier(.4, 0, .2, 1) infinite;
+}
+@keyframes exec-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(360%); }
+}
 .exec-progress-btn svg { color: var(--muted); align-self: center; }
 .exec-bar-wrap {
   position: relative;
@@ -973,3 +1011,199 @@ input[type=checkbox] { accent-color: var(--accent); }
 .runner-status-item { display: flex; align-items: center; gap: 8px; font-size: 12px; flex-wrap: wrap; }
 .ok-tag { color: #10a37f; font-weight: 500; }
 .bad-tag { color: var(--danger, #e5484d); font-weight: 500; }
+
+/* 升级：四段式阶段进度条、实时意图摘要、并发防踩踏提示条、Worktree 管理条、同目录排队卡片 */
+.phase-stepper {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+.phase-step {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  min-width: 0;
+}
+.phase-step .phase-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--line);
+  flex-shrink: 0;
+}
+.phase-step .phase-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phase-step.is-done {
+  border-color: rgba(16, 163, 127, 0.35);
+  color: var(--ink);
+}
+.phase-step.is-done .phase-dot {
+  background: #10a37f;
+}
+.phase-step.is-current {
+  border-color: var(--accent);
+  background: rgba(79, 110, 247, 0.08);
+  color: var(--accent);
+  font-weight: 600;
+}
+.phase-step.is-current .phase-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(79, 110, 247, 0.22);
+}
+.phase-step.is-warn {
+  border-color: rgba(229, 72, 77, 0.45);
+  background: rgba(229, 72, 77, 0.08);
+  color: var(--danger, #e5484d);
+}
+.phase-step.is-warn .phase-dot {
+  background: var(--danger, #e5484d);
+}
+.row-stage {
+  font-size: 11px;
+  color: var(--accent);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+.wt-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  border: 1px solid rgba(16, 163, 127, 0.4);
+  color: #10a37f;
+  flex-shrink: 0;
+}
+.intent-callout {
+  margin: 12px 0 12px;
+  padding: 10px 14px;
+  border-radius: 0 10px 10px 0;
+  border-left: 2.5px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.intent-callout-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .01em;
+  color: var(--accent);
+  opacity: .92;
+}
+.intent-callout-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--ink);
+  word-break: break-word;
+}
+.intent-callout + .reply-activity {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.conflict-banner {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 119, 6, 0.4);
+  background: rgba(217, 119, 6, 0.08);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.conflict-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: #b45309;
+}
+.conflict-list {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--ink);
+  font-size: 12px;
+}
+.conflict-policies {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+}
+.conflict-policies label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.conflict-policies label.on {
+  background: rgba(79, 110, 247, 0.1);
+  font-weight: 600;
+}
+.worktree-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(16, 163, 127, 0.35);
+  background: rgba(16, 163, 127, 0.06);
+  font-size: 12px;
+}
+.wt-bar-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.wt-meta {
+  color: var(--muted);
+}
+.wt-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.queued-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--line);
+  background: var(--surface);
+  margin-bottom: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.withdraw-queued-btn {
+  margin-left: auto;
+  font-size: 11px;
+}
+@media (max-width: 600px) {
+  .phase-stepper {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

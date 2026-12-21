@@ -9,6 +9,13 @@ const run = promisify(execFile);
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const clientInfo = { name: 'stack_agy_agent_board', title: '代理任务', version: '0.2.0' };
 
+const VALID_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+function normalizeEffort(raw) {
+  const value = String(raw || '').trim().toLowerCase();
+  return VALID_EFFORTS.has(value) ? value : '';
+}
+
 const TEAM_MODES = {
   solo: '',
   parallel: '请使用子智能体并行核查可独立处理的事项，分配明确的工作范围，等待实际回报，再由主智能体汇总结果。',
@@ -164,9 +171,9 @@ export function createCodexRunner({
     get connectionStatus() { return rpc.status || { connected: false, lastError: '' }; },
     exists() { return repo.exists(); },
     isActive(id) { return activeTurns.has(String(id || '').toLowerCase()); },
-    list({ days, dispatches, query, limit } = {}) {
+    list({ days, dispatches, onlyDispatched = false, query, limit } = {}) {
       if (!repo.exists()) return [];
-      const rows = repo.list({ days, source: 'exec', dispatches, query, limit });
+      const rows = repo.list({ days, source: 'all', dispatches, onlyDispatched, query, limit });
       return rows.map(tagSummary);
     },
     detail(id, opts) {
@@ -202,6 +209,7 @@ export function createCodexRunner({
     async startThread({ cwd, mode = 'solo', text, key, options = {} }) {
       const perm = getPermissionMode();
       const model = typeof options.model === 'string' && options.model.trim() ? options.model.trim() : '';
+      const effort = normalizeEffort(options.thinking || options.effort);
       const sandbox = perm === 'readonly' ? 'read-only' : 'workspace-write';
       const approvalPolicy = perm === 'workspace' ? 'on-request' : 'on-request';
       const startParams = {
@@ -210,7 +218,8 @@ export function createCodexRunner({
         ephemeral: false,
         sandbox,
         approvalPolicy,
-        ...(model ? { model } : {})
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {})
       };
       const { thread } = await rpc.call('thread/start', startParams);
       if (!uuid.test(thread?.id)) throw new Error('Codex 未返回有效的会话 ID。');
@@ -219,7 +228,8 @@ export function createCodexRunner({
         threadId: thread.id,
         input: [{ type: 'text', text: prompt }],
         clientUserMessageId: key,
-        ...(model ? { model } : {})
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {})
       });
       const turn = result.turn?.id || result.turnId;
       if (!turn) throw Object.assign(new Error('Codex 未确认本轮 ID，请核对执行日志。'), { uncertain: true, threadId: thread.id });
@@ -235,8 +245,15 @@ export function createCodexRunner({
         }
       }
       const model = typeof options.model === 'string' && options.model.trim() ? options.model.trim() : '';
+      const effort = normalizeEffort(options.thinking || options.effort);
       const prompt = text + (TEAM_MODES[mode] ? '\n\n' + TEAM_MODES[mode] : '');
-      const params = { threadId: id, input: [{ type: 'text', text: prompt }], clientUserMessageId: key, ...(model ? { model } : {}) };
+      const params = {
+        threadId: id,
+        input: [{ type: 'text', text: prompt }],
+        clientUserMessageId: key,
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {})
+      };
       const result = action === 'steer'
         ? await rpc.call('turn/steer', { ...params, expectedTurnId: previous })
         : await rpc.call('turn/start', params);

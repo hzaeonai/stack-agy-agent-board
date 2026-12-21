@@ -58,6 +58,8 @@ export function createTaskStore(dataDir) {
       pgid INTEGER,
       proc_comm TEXT NOT NULL DEFAULT '',
       worktree_path TEXT NOT NULL DEFAULT '',
+      worktree_branch TEXT NOT NULL DEFAULT '',
+      base_cwd TEXT NOT NULL DEFAULT '',
       degraded_reason TEXT NOT NULL DEFAULT '',
       last_activity TEXT NOT NULL DEFAULT '',
       PRIMARY KEY(runner, id)
@@ -119,6 +121,12 @@ export function createTaskStore(dataDir) {
     );
     CREATE INDEX IF NOT EXISTS audit_session_idx ON audit(runner, session_id, ts DESC);
   `);
+  for (const sql of [
+    "ALTER TABLE sessions ADD COLUMN worktree_branch TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE sessions ADD COLUMN base_cwd TEXT NOT NULL DEFAULT ''"
+  ]) {
+    try { db.exec(sql); } catch { /* column exists */ }
+  }
 
   function getSession(runner, id) {
     return db.prepare('SELECT * FROM sessions WHERE runner=? AND id=?').get(runner, id) || null;
@@ -148,8 +156,8 @@ export function createTaskStore(dataDir) {
     if (!existing) {
       db.prepare(`INSERT INTO sessions(
         runner, id, title, cwd, status, source, stop_reason, error, model, effort, progress,
-        started_at, last_event_at, pid, pgid, proc_comm, worktree_path, degraded_reason, last_activity
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        started_at, last_event_at, pid, pgid, proc_comm, worktree_path, worktree_branch, base_cwd, degraded_reason, last_activity
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         runner,
         id,
         redactText(patch.title || ''),
@@ -167,6 +175,8 @@ export function createTaskStore(dataDir) {
         patch.pgid ?? null,
         String(patch.procComm || ''),
         String(patch.worktreePath || ''),
+        String(patch.worktreeBranch || ''),
+        String(patch.baseCwd || ''),
         String(patch.degradedReason || ''),
         redactText(patch.lastActivity || '')
       );
@@ -183,7 +193,7 @@ export function createTaskStore(dataDir) {
 
     db.prepare(`UPDATE sessions SET
       title=?, cwd=?, status=?, source=?, stop_reason=?, error=?, model=?, effort=?, progress=?,
-      started_at=?, last_event_at=?, pid=?, pgid=?, proc_comm=?, worktree_path=?, degraded_reason=?, last_activity=?
+      started_at=?, last_event_at=?, pid=?, pgid=?, proc_comm=?, worktree_path=?, worktree_branch=?, base_cwd=?, degraded_reason=?, last_activity=?
       WHERE runner=? AND id=?`).run(
       patch.title ? redactText(patch.title) : existing.title,
       patch.cwd ? String(patch.cwd) : existing.cwd,
@@ -200,6 +210,8 @@ export function createTaskStore(dataDir) {
       patch.pgid !== undefined ? patch.pgid : existing.pgid,
       patch.procComm !== undefined ? String(patch.procComm) : existing.proc_comm,
       patch.worktreePath !== undefined ? String(patch.worktreePath) : existing.worktree_path,
+      patch.worktreeBranch !== undefined ? String(patch.worktreeBranch) : (existing.worktree_branch || ''),
+      patch.baseCwd !== undefined ? String(patch.baseCwd) : (existing.base_cwd || ''),
       patch.degradedReason !== undefined ? String(patch.degradedReason) : existing.degraded_reason,
       patch.lastActivity ? redactText(patch.lastActivity) : existing.last_activity,
       runner,
@@ -313,7 +325,9 @@ export function createTaskStore(dataDir) {
         pid: p.pid,
         pgid: p.pgid,
         procComm: p.procComm,
-        worktreePath: p.worktreePath
+        worktreePath: p.worktreePath,
+        worktreeBranch: p.worktreeBranch,
+        baseCwd: p.baseCwd
       }, source);
     } else if (ev.type === 'session.ended') {
       upsertSessionMeta(ev.runner, ev.sessionId, {

@@ -22,11 +22,50 @@ export type Counts = {
   messages: number; subagents: number; filesTouched: number;
 };
 
+export type ExecutionStage = 'explore' | 'implement' | 'verify' | 'finalize';
+
+export type PhaseState = {
+  stage: ExecutionStage;
+  stageIndex: 0 | 1 | 2 | 3;
+  verifyState?: 'idle' | 'running' | 'passed' | 'failed';
+  editRounds: number;
+  currentIntent: string;
+  checklist?: { done: number; total: number; percent: number } | null;
+};
+
+export type QueuedTask = {
+  key: string;
+  runner: RunnerId;
+  cwd: string;
+  project: string;
+  title: string;
+  text: string;
+  mode: TeamMode;
+  createdAt: string;
+};
+
+export type WorktreeStatus = {
+  ok?: boolean;
+  exists: boolean;
+  worktreePath: string;
+  branchName: string;
+  baseBranch: string;
+  baseCwd?: string;
+  dirtyCount: number;
+  aheadCommits: number;
+  diffStat: string;
+  files: string[];
+};
+
 export type SessionSummary = {
   id: string; runner: RunnerId; file: string; cwd: string; project: string; source: Exclude<Source, 'all'>; originator: string; cliVersion: string;
   parentThreadId: string; agentNickname: string; agentPath: string;
   model: string; effort: string; sandbox: string; approval: string;
-  title: string; status: Status; stopReason?: string; error?: string; degradedReason?: string; startedAt: string; lastEventAt: string; elapsedMs: number; progress: number | null; turns: number;
+  title: string; status: Status; stopReason?: string; error?: string; degradedReason?: string; startedAt: string; lastEventAt: string; elapsedMs: number; progress: number | null;
+  phaseState?: PhaseState;
+  dispatchedBy?: 'antigravity' | 'local';
+  worktreePath?: string; worktreeBranch?: string; baseCwd?: string;
+  turns: number;
   currentTurnStartedAt: string; counts: Counts;
   tokens: { input: number; cached: number; output: number; total: number; reasoning?: number; cacheHitRate?: number | null; tokensPerSec?: number | null; reported?: boolean };
   cost?: number;
@@ -67,6 +106,7 @@ export type AuditEntry = {
 
 export type SessionDetail = {
   control?: TaskControl;
+  worktreeStatus?: WorktreeStatus | null;
   summary: SessionSummary;
   turns: { id: string; number: number; startedAt: string; endedAt: string; status: Status; reason: string }[];
   files: { path: string; type: string; source?: 'subagent' | 'workspace' }[];
@@ -84,5 +124,4 @@ export type Settings = {
   pollSec: number;
   defaultRunner: RunnerId;
   permissionMode: PermissionMode;
-  injectProgressHint: boolean;
 };

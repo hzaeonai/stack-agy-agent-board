@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { resolveOpenCodeDb } from './runners/opencode.mjs';
+import { listRolloutFiles, resolveCodexHome } from './codex-sessions.mjs';
 
 const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const codexPlainId = new RegExp('OpenAI Codex[^\\x00]{0,1400}?\\bsession id:\\s*(' + UUID + ')', 'i');
@@ -51,7 +52,11 @@ function readLaunch(payload) {
     title = label ? JSON.parse(label[1]).replace(/^(?:后台运行|启动|调用|运行)\s*(?:Codex|OpenCode|Pi)\s*(?:执行\s*)?/i, '').trim() : '';
   } catch { /* optional title */ }
   const ocTitle = runner === 'opencode' ? extractCliFlagValue(cmd, '--title') : '';
-  return { runner, cmd, id, title: title.slice(0, 72), ocTitle };
+  const logMatch = output.match(/Log:\s*file:\/\/([^\s\n\r]+)/);
+  const logPath = logMatch ? logMatch[1].trim() : '';
+  const redirMatch = cmd.match(/(?:^|\s)>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))/);
+  const redirectPath = (redirMatch?.[1] || redirMatch?.[2] || redirMatch?.[3] || '').trim();
+  return { runner, cmd, id, title: title.slice(0, 72), ocTitle, logPath, redirectPath };
 }
 
 export function readDispatch(payload) {
@@ -64,7 +69,7 @@ function readTaskLogId(runner, cmd, file) {
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     if (!fs.fstatSync(fd).isFile()) return '';
-    const head = Buffer.alloc(8192);
+    const head = Buffer.alloc(65536);
     const n = fs.readSync(fd, head, 0, head.length, 0);
     return launchId(runner, cmd, head.toString('utf8', 0, n));
   } catch (error) {
@@ -117,7 +122,48 @@ function matchOpenCodeSession(launch, logFile, sessions, usedIds) {
   return '';
 }
 
-export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini', 'antigravity', 'conversations'), opencodeDbPath = resolveOpenCodeDb(), { ttlMs = 1000 } = {}) {
+function readCodexRolloutMeta(codexHome) {
+  const sessionsDir = path.join(codexHome, 'sessions');
+  if (!fs.existsSync(sessionsDir)) return [];
+  const files = listRolloutFiles(sessionsDir, { days: 7 });
+  const out = [];
+  for (const f of files.slice(0, 200)) {
+    let cwd = '';
+    let createdMs = f.mtimeMs || 0;
+    try {
+      const fd = fs.openSync(f.file, 'r');
+      try {
+        const buf = Buffer.alloc(2048);
+        const n = fs.readSync(fd, buf, 0, buf.length, 0);
+        const firstLine = buf.toString('utf8', 0, n).split('\n')[0];
+        const parsed = JSON.parse(firstLine);
+        const p = parsed?.payload || {};
+        cwd = String(p.cwd || '');
+        const ts = Date.parse(p.timestamp || parsed?.timestamp || '');
+        if (Number.isFinite(ts) && ts > 0) createdMs = ts;
+      } finally { fs.closeSync(fd); }
+    } catch { /* ignore malformed head */ }
+    out.push({ id: f.id, cwd, time_created: createdMs });
+  }
+  return out;
+}
+
+function matchCodexSession(launch, logFile, sessions, usedIds) {
+  const stat = fs.statSync(logFile, { throwIfNoEntry: false });
+  const logTs = stat ? (stat.birthtimeMs || stat.ctimeMs || stat.mtimeMs || 0) : 0;
+  if (logTs <= 0) return '';
+  const nearby = sessions.filter((s) => !usedIds.has(s.id) && s.time_created >= logTs - 15000 && s.time_created <= logTs + 60000);
+  if (nearby.length === 1) return nearby[0].id;
+  if (nearby.length > 1) {
+    const byDir = nearby.filter((s) => s.cwd && launch.cmd.includes(s.cwd));
+    const pool = byDir.length ? byDir : nearby;
+    pool.sort((a, b) => Math.abs((a.time_created || 0) - logTs) - Math.abs((b.time_created || 0) - logTs));
+    return pool[0].id;
+  }
+  return '';
+}
+
+export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini', 'antigravity', 'conversations'), opencodeDbPath = resolveOpenCodeDb(), { ttlMs = 1000, codexHome = resolveCodexHome() } = {}) {
   const databases = new Map();
   const brain = path.join(directory, '..', 'brain');
   let lastResult = null;
@@ -127,6 +173,7 @@ export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini
     if (lastResult && ttlMs > 0 && now - lastAt < ttlMs) return lastResult;
     const result = { codex: new Map(), opencode: new Map(), pi: new Map() };
     const unresolvedOpenCode = [];
+    const unresolvedCodex = [];
     let entries;
     try { entries = fs.readdirSync(directory); } catch (error) { if (error.code === 'ENOENT') return result; throw error; }
     for (const name of entries.filter((f) => /^[a-f0-9-]{36}\.db$/i.test(f))) {
@@ -139,8 +186,8 @@ export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini
       if (cached?.stamp !== stamp) {
         const db = new DatabaseSync(file, { readOnly: true });
         try {
-          const rows = db.prepare(`SELECT idx, step_payload FROM steps WHERE step_type = 132
-            AND instr(step_payload, CAST('run_command' AS BLOB)) > 0
+          const rows = db.prepare(`SELECT idx, step_payload FROM steps
+            WHERE instr(step_payload, CAST('run_command' AS BLOB)) > 0
             AND (instr(step_payload, CAST('codex' AS BLOB)) > 0
               OR instr(step_payload, CAST('opencode' AS BLOB)) > 0
               OR instr(step_payload, CAST('pi ' AS BLOB)) > 0)`);
@@ -159,10 +206,13 @@ export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini
       }
       const taskLogs = path.join(brain, path.basename(name, '.db'), '.system_generated', 'tasks');
       for (const launch of cached.launches) {
-        const logFile = path.join(taskLogs, 'task-' + launch.step + '.log');
-        const id = launch.id || readTaskLogId(launch.runner, launch.cmd, logFile);
+        const logFile = launch.logPath || path.join(taskLogs, 'task-' + launch.step + '.log');
+        const id = launch.id
+          || readTaskLogId(launch.runner, launch.cmd, logFile)
+          || (launch.redirectPath && path.isAbsolute(launch.redirectPath) ? readTaskLogId(launch.runner, launch.cmd, launch.redirectPath) : '');
         if (id && result[launch.runner]) result[launch.runner].set(id, launch.title);
         else if (!id && launch.runner === 'opencode') unresolvedOpenCode.push({ launch, logFile });
+        else if (!id && launch.runner === 'codex') unresolvedCodex.push({ launch, logFile });
       }
     }
     if (unresolvedOpenCode.length) {
@@ -174,6 +224,19 @@ export function createDispatchIndex(directory = path.join(os.homedir(), '.gemini
           if (matchedId) {
             usedIds.add(matchedId);
             result.opencode.set(matchedId, launch.title || launch.ocTitle);
+          }
+        }
+      }
+    }
+    if (unresolvedCodex.length) {
+      const sessions = readCodexRolloutMeta(codexHome);
+      if (sessions.length) {
+        const usedIds = new Set(result.codex.keys());
+        for (const { launch, logFile } of unresolvedCodex) {
+          const matchedId = matchCodexSession(launch, logFile, sessions, usedIds);
+          if (matchedId) {
+            usedIds.add(matchedId);
+            result.codex.set(matchedId, launch.title);
           }
         }
       }

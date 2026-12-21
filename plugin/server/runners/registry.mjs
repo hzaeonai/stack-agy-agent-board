@@ -19,14 +19,14 @@ export const RUNNER_META = {
     label: 'Codex',
     envKey: 'STACK_AGY_CODEX_BIN',
     binName: 'codex',
-    capabilities: { steer: true, queue: true, stop: true, turnStrict: true, teamMode: true, model: true, agent: false, thinking: false, worktree: true }
+    capabilities: { steer: true, queue: true, stop: true, turnStrict: true, teamMode: true, model: true, agent: false, thinking: true, worktree: true }
   },
   opencode: {
     id: 'opencode',
     label: 'OpenCode',
     envKey: 'STACK_AGY_OPENCODE_BIN',
     binName: 'opencode',
-    capabilities: { steer: false, queue: true, stop: true, turnStrict: false, teamMode: false, model: true, agent: true, thinking: false, worktree: true }
+    capabilities: { steer: false, queue: true, stop: true, turnStrict: false, teamMode: false, model: true, agent: true, thinking: true, worktree: true }
   },
   pi: {
     id: 'pi',

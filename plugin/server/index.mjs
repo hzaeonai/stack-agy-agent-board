@@ -10,7 +10,7 @@ import { createDispatchIndex } from './dispatches.mjs';
 import { createStore, resolveDataDir } from './store.mjs';
 import { cleanupLegacyGlobalProgress as defaultCleanupLegacyProgress } from './progress-sync.mjs';
 import { redactText } from './redact.mjs';
-import { hasLiveCliProcess, resolveSecurityConfig } from './security.mjs';
+import { applyDynamicRoots, hasLiveCliProcess, resolveSecurityConfig } from './security.mjs';
 import { createTaskStore } from './task-store.mjs';
 import { detectRunners, isValidRunner, listRunnerModels, parseTaskKey, RUNNER_IDS, RUNNER_META } from './runners/registry.mjs';
 import { createCodexRunner } from './runners/codex.mjs';
@@ -19,7 +19,6 @@ import { createPiRunner } from './runners/pi.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_HTML_PATH = path.resolve(__dirname, '..', 'dist', 'app.html');
-const PROGRESS_MCP_PATH = path.resolve(__dirname, 'progress-mcp.mjs');
 
 export const APP_RESOURCE_URI = 'ui://stack-agy-agent-board/app.html';
 export const APP_MIME_TYPE = 'text/html;profile=mcp-app';
@@ -158,7 +157,7 @@ export function getToolsList(lang = resolveLang()) {
           mode: { type: 'string', enum: ['solo', 'parallel', 'review'], description: '可选，Codex 协作模式' },
           model: { type: 'string', description: '可选，指定模型名（Codex / OpenCode / Pi 均支持）；留空则沿用该执行器本机默认模型，绝不写死' },
           agent: { type: 'string', description: '可选，OpenCode 指定 Agent' },
-          thinking: { type: 'string', description: '可选，Pi 指定思考深度（off/minimal/low/medium/high/xhigh/max）' },
+          thinking: { type: 'string', description: '可选，思考/推理深度（none/minimal/low/medium/high/xhigh/max；OpenCode 自动转为 variant，Codex 透传 effort，Pi 透传 thinkingLevel）' },
           worktree: { type: 'boolean', description: '可选，是否在独立 git worktree 中运行（三端通用，默认 false）' }
         }
       }
@@ -179,10 +178,15 @@ export function getToolsList(lang = resolveLang()) {
     {
       name: 'app_list_sessions',
       title: '列出会话',
-      description: '仅供 UI 调用：聚合列出 Codex / OpenCode / Pi 的派发会话摘要。',
+      description: '仅供 UI 调用：聚合列出 Codex / OpenCode / Pi 的本机全部近期会话摘要与同目录排队任务。',
       inputSchema: {
         type: 'object',
-        properties: { days: { type: 'number' }, runner: { type: 'string', enum: ['all', ...RUNNER_IDS] }, query: { type: 'string' } }
+        properties: {
+          days: { type: 'number' },
+          runner: { type: 'string', enum: ['all', ...RUNNER_IDS] },
+          query: { type: 'string' },
+          onlyDispatched: { type: 'boolean' }
+        }
       },
       _meta: APP_ONLY
     },
@@ -283,8 +287,38 @@ export function getToolsList(lang = resolveLang()) {
     {
       name: 'app_save_settings',
       title: '保存设置',
-      description: '仅供 UI 调用：保存界面偏好设置（权限档位与全局同步由环境变量只读控制）。',
+      description: '仅供 UI 调用：保存界面偏好设置（权限档位由环境变量只读控制）。',
       inputSchema: { type: 'object', properties: { settings: { type: 'object' } } },
+      _meta: APP_ONLY
+    },
+    {
+      name: 'app_check_cwd_conflicts',
+      title: '检测同目录并发任务',
+      description: '仅供 UI 调用：检测目标项目目录是否已有运行中任务，辅助选择独立 Worktree 或串行排队。',
+      inputSchema: { type: 'object', properties: { cwd: { type: 'string' } } },
+      _meta: APP_ONLY
+    },
+    {
+      name: 'app_withdraw_queued',
+      title: '撤回同目录排队任务',
+      description: '仅供 UI 调用：撤回尚未拉起的同目录串行排队任务。',
+      inputSchema: { type: 'object', required: ['key'], properties: { key: { type: 'string' } } },
+      _meta: APP_ONLY
+    },
+    {
+      name: 'app_worktree_action',
+      title: '管理任务独立 Worktree',
+      description: '仅供 UI 调用：查看独立 Worktree 分支变更、安全合回主分支或清理 Worktree。',
+      inputSchema: {
+        type: 'object',
+        required: ['runner', 'id', 'action'],
+        properties: {
+          runner: { type: 'string', enum: RUNNER_IDS },
+          id: { type: 'string' },
+          action: { type: 'string', enum: ['status', 'merge', 'cleanup'] },
+          force: { type: 'boolean' }
+        }
+      },
       _meta: APP_ONLY
     }
   ];
@@ -352,6 +386,9 @@ function overlayTaskStoreSummary(summary, taskStore, { drv = null, checkLiveProc
     if (stored.model && !out.model) out.model = stored.model;
     if (stored.effort && !out.effort) out.effort = stored.effort;
     if (stored.last_activity && !out.lastActivity) out.lastActivity = stored.last_activity;
+    if (stored.worktree_path) out.worktreePath = stored.worktree_path;
+    if (stored.worktree_branch) out.worktreeBranch = stored.worktree_branch;
+    if (stored.base_cwd) out.baseCwd = stored.base_cwd;
   }
   // 外部 CLI 进程被强杀（如重启宿主）时日志未写结束事件：若无事件真源、无托管活跃态、20s 无写入且本机无对应 CLI 进程，则立刻修正为已中断
   if (out.status === 'running' && stored?.source !== 'event' && !drv?.isActive?.(out.id)) {
@@ -451,8 +488,7 @@ export function createRuntime({
     defaultCwd,
     taskStore,
     securityConfig: security,
-    env,
-    getInjectProgressHint: () => store.loadSettings().injectProgressHint
+    env
   });
 
   const runtime = {
@@ -488,7 +524,7 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     return memoDispatches;
   }
 
-  function listAll({ days, runnerFilter = 'all', query = '' }) {
+  function listAll({ days, runnerFilter = 'all', query = '', onlyDispatched = true }) {
     const { merged, panel } = mergedDispatches();
     const targetRunners = (runnerFilter && runnerFilter !== 'all' && isValidRunner(runnerFilter)) ? [runnerFilter] : RUNNER_IDS;
     const rows = [];
@@ -497,11 +533,17 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     for (const r of targetRunners) {
       const drv = runners[r];
       if (!drv) continue;
-      const list = drv.list({ days, dispatches: merged[r], query }) || [];
+      const list = drv.list({ days, dispatches: merged[r], onlyDispatched, query }) || [];
       for (const s of list) {
         const key = `${r}:${s.id}`;
         seen.add(key);
-        const enriched = overlayTaskStoreSummary({ ...s, runner: r, panelTask: panel[r].has(s.id) }, taskStore, { drv, checkLiveProcess: ctx.checkLiveProcess });
+        const isDispatched = merged[r].has(s.id);
+        const enriched = overlayTaskStoreSummary({
+          ...s,
+          runner: r,
+          panelTask: panel[r].has(s.id),
+          dispatchedBy: s.dispatchedBy || (isDispatched ? 'antigravity' : 'local')
+        }, taskStore, { drv, checkLiveProcess: ctx.checkLiveProcess });
         rows.push(enriched);
       }
       const q = String(query || '').trim().toLowerCase();
@@ -593,12 +635,11 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
         options
       });
       const label = RUNNER_META[res.runner]?.label || res.runner;
-      const hintNote = settings.injectProgressHint ? '\n（已按设置附加进度汇报提示）' : '';
       const rcptNote = res.receipt === 'assumed' ? '\n（回执为待对账状态，请稍后刷新确认）' : '';
       return {
         content: [{
           type: 'text',
-          text: `已派发给 ${label}（${action === 'new' ? '新任务' : action === 'queue' ? '排队下一轮' : '续轮'}）\n会话 ID：${res.runner}:${res.id}\n工作目录：${args?.cwd || defaultCwd}\n权限档位：${effectiveSecurity.permissionMode}${hintNote}${rcptNote}\n可用 get_agent_task 查询进度或在「代理任务」面板查看实时日志。`
+          text: `已派发给 ${label}（${action === 'new' ? '新任务' : action === 'queue' ? '排队下一轮' : '续轮'}）\n会话 ID：${res.runner}:${res.id}\n工作目录：${args?.cwd || defaultCwd}\n权限档位：${effectiveSecurity.permissionMode}${rcptNote}\n可用 get_agent_task 查询进度或在「代理任务」面板查看实时日志。`
         }],
         structuredContent: res
       };
@@ -645,11 +686,14 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     const settings = store.loadSettings();
     const days = Number(args?.days) || settings.days;
     const runnerFilter = args?.runner || 'all';
-    const sessions = listAll({ days, runnerFilter, query: args?.query || '' }).map(slimSummary);
+    const onlyDispatched = args?.onlyDispatched !== undefined ? Boolean(args.onlyDispatched) : true;
+    const sessions = listAll({ days, runnerFilter, query: args?.query || '', onlyDispatched }).map(slimSummary);
+    const queuedTasks = controls?.listQueuedCwdTasks?.() || [];
     return {
       content: [{ type: 'text', text: `${sessions.length} 个会话` }],
       structuredContent: {
         sessions,
+        queuedTasks,
         days,
         runner: runnerFilter,
         runners: detectRunners(env),
@@ -669,7 +713,7 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     const { merged, panel } = mergedDispatches();
     const beforeSeq = Number.isSafeInteger(args?.beforeSeq) ? args.beforeSeq : 0;
     const sinceSeq = Number.isSafeInteger(args?.sinceSeq) ? args.sinceSeq : 0;
-    let detail = (drv && merged[runner].has(id)) ? drv.detail(id, { sinceSeq, beforeSeq, includeWorkspaceFiles: !beforeSeq }) : null;
+    let detail = drv ? drv.detail(id, { sinceSeq, beforeSeq, includeWorkspaceFiles: !beforeSeq }) : null;
     if (!detail) {
       const row = controls?.listTaskRows(runner).find((r) => r.id === id);
       if (row) {
@@ -678,13 +722,21 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
       }
     }
     if (!detail) return { isError: true, content: [{ type: 'text', text: `未找到会话：${runner}:${id}` }] };
-    detail.summary = overlayTaskStoreSummary({ ...detail.summary, runner }, taskStore, { drv, checkLiveProcess: ctx.checkLiveProcess });
+    const isDispatched = Boolean(merged[runner]?.has(id));
+    detail.summary = overlayTaskStoreSummary({
+      ...detail.summary,
+      runner,
+      dispatchedBy: detail.summary.dispatchedBy || (isDispatched ? 'antigravity' : 'local')
+    }, taskStore, { drv, checkLiveProcess: ctx.checkLiveProcess });
     detail.summary.panelTask = panel[runner].has(id);
     if (merged[runner].get(id)) detail.summary.title = merged[runner].get(id);
+    const wtMeta = controls?.getTaskWorktreeMeta?.(runner, id);
+    const worktreeStatus = wtMeta?.worktreePath ? controls?.worktreeAction?.({ runner, id, action: 'status' }) : null;
     return {
       content: [{ type: 'text', text: `${detail.items.length} 条` }],
       structuredContent: {
         ...detail,
+        worktreeStatus,
         control: controls?.state(runner, id, detail),
         audit: taskStore?.listAudit({ runner, sessionId: id, limit: 30 }) || [],
         generatedAtMs: Date.now()
@@ -698,8 +750,7 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
       return { isError: true, content: [{ type: 'text', text: String(e.message || e) }] };
     }
     const { runner, id } = target;
-    const { merged } = mergedDispatches();
-    const item = merged[runner]?.has(id) ? runners[runner]?.item(id, Number(args?.seq)) : null;
+    const item = runners[runner]?.item(id, Number(args?.seq)) || null;
     if (!item) return { isError: true, content: [{ type: 'text', text: '条目不存在' }] };
     return { content: [{ type: 'text', text: 'ok' }], structuredContent: { item } };
   }
@@ -710,8 +761,7 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
       return { isError: true, content: [{ type: 'text', text: String(e.message || e) }] };
     }
     const { runner, id } = target;
-    const { merged } = mergedDispatches();
-    const file = merged[runner]?.has(id) ? runners[runner]?.previewFile(id, args?.path, { replyLink: Boolean(args?.replyLink) }) : null;
+    const file = runners[runner]?.previewFile(id, args?.path, { replyLink: Boolean(args?.replyLink) }) || null;
     if (!file) return { isError: true, content: [{ type: 'text', text: '无法读取该文件' }] };
     const resolvedPath = file.path || String(args?.path || '');
     return { content: [{ type: 'text', text: resolvedPath }], structuredContent: { path: resolvedPath, ...file } };
@@ -754,7 +804,6 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
         runners: detectRunners(env),
         defaultCwd,
         dataDir: store.dataDir,
-        progressMcpPath: PROGRESS_MCP_PATH,
         legacyProgressCleanup: ctx.legacyProgressCleanup || null,
         generatedAtMs: Date.now()
       }
@@ -779,6 +828,7 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     const incoming = { ...(args?.settings || {}) };
     delete incoming.permissionMode;
     delete incoming.syncGlobalProgress;
+    delete incoming.injectProgressHint;
     const saved = store.saveSettings(incoming);
     const settings = {
       ...saved,
@@ -788,6 +838,22 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
       content: [{ type: 'text', text: '设置已保存' }],
       structuredContent: { settings, generatedAtMs: Date.now() }
     };
+  }
+
+  if (name === 'app_check_cwd_conflicts') {
+    const res = controls.checkCwdConflicts(args?.cwd || defaultCwd);
+    return { content: [{ type: 'text', text: `${res.conflicts.length} 个冲突` }], structuredContent: res };
+  }
+
+  if (name === 'app_withdraw_queued') {
+    const res = controls.withdrawQueued(args?.key);
+    return { content: [{ type: 'text', text: '已撤回排队任务' }], structuredContent: res };
+  }
+
+  if (name === 'app_worktree_action') {
+    const { runner, id } = resolveTarget(args?.id, args?.runner);
+    const res = controls.worktreeAction({ runner, id, action: args?.action || 'status', force: Boolean(args?.force) });
+    return { content: [{ type: 'text', text: res.message || 'ok' }], structuredContent: res };
   }
 
   return { isError: true, content: [{ type: 'text', text: `未知工具：${name}` }] };
@@ -813,6 +879,19 @@ function startStdioServer() {
   let logLevel = 'info';
 
   const send = (obj) => { writeStdout(`${JSON.stringify(obj)}\n`); };
+  let serverReqSeq = 0;
+  const pendingHostRequests = new Map();
+  let hostSupportsRoots = false;
+
+  const requestHostRoots = () => {
+    if (!hostSupportsRoots || ctx.security?.explicitRoots) return;
+    const reqId = `roots-${++serverReqSeq}`;
+    pendingHostRequests.set(reqId, (res) => {
+      const roots = Array.isArray(res?.roots) ? res.roots.map((r) => r?.uri || r?.path || '').filter(Boolean) : [];
+      if (roots.length) applyDynamicRoots(ctx.security, roots);
+    });
+    send({ jsonrpc: '2.0', id: reqId, method: 'roots/list', params: {} });
+  };
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   rl.on('line', async (line) => {
@@ -820,13 +899,25 @@ function startStdioServer() {
     if (!trimmed) return;
     let msg;
     try { msg = JSON.parse(trimmed); } catch { return; }
+    if (!msg.method && msg.id != null && pendingHostRequests.has(msg.id)) {
+      const handler = pendingHostRequests.get(msg.id);
+      pendingHostRequests.delete(msg.id);
+      if (!msg.error) handler(msg.result);
+      return;
+    }
+    if (msg.method === 'notifications/roots/list_changed') {
+      requestHostRoots();
+      return;
+    }
     if (msg.id == null) return;
     const { id, method, params = {} } = msg;
     try {
       if (method === 'initialize') {
         const requested = String(params.protocolVersion || '');
         const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : SUPPORTED_PROTOCOL_VERSIONS[0];
+        hostSupportsRoots = Boolean(params.capabilities?.roots);
         send({ jsonrpc: '2.0', id, result: { protocolVersion, capabilities: getServerCapabilities(), serverInfo: SERVER_INFO } });
+        if (hostSupportsRoots) setImmediate(requestHostRoots);
       } else if (method === 'ping') {
         send({ jsonrpc: '2.0', id, result: {} });
       } else if (method === 'tools/list') {
