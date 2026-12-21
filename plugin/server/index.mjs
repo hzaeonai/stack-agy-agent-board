@@ -315,7 +315,7 @@ export function getToolsList(lang = resolveLang()) {
         properties: {
           runner: { type: 'string', enum: RUNNER_IDS },
           id: { type: 'string' },
-          action: { type: 'string', enum: ['status', 'merge', 'cleanup'] },
+          action: { type: 'string', enum: ['status', 'diff', 'merge', 'cleanup'] },
           force: { type: 'boolean' }
         }
       },

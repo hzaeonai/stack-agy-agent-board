@@ -6,6 +6,7 @@ import { isValidRunner, RUNNER_IDS } from './runners/registry.mjs';
 import { createTaskStore } from './task-store.mjs';
 import {
   createTaskWorktree,
+  diffTaskWorktree,
   evaluateApproval,
   inspectTaskWorktree,
   isGitRepository,
@@ -186,6 +187,9 @@ export function createControls({
     const repoDir = meta.baseCwd || defaultCwd;
     if (action === 'status') {
       return { ok: true, ...inspectTaskWorktree(repoDir, meta.worktreePath, meta.worktreeBranch), baseCwd: repoDir };
+    }
+    if (action === 'diff') {
+      return diffTaskWorktree(repoDir, meta.worktreePath, meta.worktreeBranch);
     }
     if (action === 'merge') {
       return mergeTaskWorktree(repoDir, meta.worktreePath, meta.worktreeBranch);

@@ -17,6 +17,7 @@ import {
 } from '../plugin/server/progress.mjs';
 import {
   createTaskWorktree,
+  diffTaskWorktree,
   inspectTaskWorktree,
   mergeTaskWorktree,
   removeTaskWorktree
@@ -606,17 +607,27 @@ test('Git Worktree 具名分支隔离：创建、巡检、安全合并、冲突�
     git(root, ['init']);
     git(root, ['config', 'user.email', 'test@example.com']);
     git(root, ['config', 'user.name', 'Test User']);
+    fs.writeFileSync(path.join(root, '.gitignore'), '.env.local\n');
     fs.writeFileSync(path.join(root, 'a.txt'), 'line1\n');
-    git(root, ['add', 'a.txt']);
+    git(root, ['add', '.gitignore', 'a.txt']);
     git(root, ['commit', '-m', 'init']);
+    // 被 .gitignore 忽略的本地环境文件，创建 worktree 时应自动同步
+    fs.writeFileSync(path.join(root, '.env.local'), 'API_BASE=http://localhost:8080\n');
 
-    // 1. 正常创建具名分支、修改、巡检、合并与清理
+    // 1. 正常创建具名分支、自动同步 .env.local、修改、查看脱敏 Diff、巡检、合并与清理
     const wt1 = createTaskWorktree(root, dataDir, 'task1', 'opencode');
     assert.ok(wt1.branchName.startsWith('agy/opencode-task1-'));
+    assert.deepEqual(wt1.syncedEnvFiles, ['.env.local']);
+    assert.equal(fs.readFileSync(path.join(wt1.worktreePath, '.env.local'), 'utf8'), 'API_BASE=http://localhost:8080\n');
     fs.writeFileSync(path.join(wt1.worktreePath, 'b.txt'), 'from worktree\n');
+    fs.writeFileSync(path.join(wt1.worktreePath, 'a.txt'), 'line1\nline2-added\n');
+    const diffRes = diffTaskWorktree(root, wt1.worktreePath, wt1.branchName, wt1.baseBranch);
+    assert.equal(diffRes.ok, true);
+    assert.ok(diffRes.text.includes('line2-added'));
+    assert.ok(diffRes.text.includes('b.txt'));
     const st1 = inspectTaskWorktree(root, wt1.worktreePath, wt1.branchName, wt1.baseBranch);
     assert.equal(st1.exists, true);
-    assert.equal(st1.dirtyCount, 1);
+    assert.equal(st1.dirtyCount, 2);
     // 非 force 清理未合并改动时拒绝
     const guard = removeTaskWorktree(root, wt1.worktreePath, { branchName: wt1.branchName, force: false });
     assert.equal(guard.ok, false);

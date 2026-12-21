@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { redactText } from './redact.mjs';
 
 export const PERMISSION_MODES = new Set(['readonly', 'workspace', 'strict']);
 
@@ -184,6 +185,31 @@ export function isGitRepository(dir) {
   }
 }
 
+const ENV_FILE_RE = /^\.env(?:\.[A-Za-z0-9._-]+)?$/;
+
+/** 将主仓库根目录中被 .gitignore 忽略的本地 .env* 文件安全复制到新 Worktree，避免并行跑测试缺环境变量 */
+export function syncIgnoredEnvFiles(repoRoot, worktreePath) {
+  const synced = [];
+  if (!repoRoot || !worktreePath || !fs.existsSync(repoRoot) || !fs.existsSync(worktreePath)) return synced;
+  let entries = [];
+  try { entries = fs.readdirSync(repoRoot, { withFileTypes: true }); } catch { return synced; }
+  for (const ent of entries) {
+    if (!ent.isFile() || !ENV_FILE_RE.test(ent.name)) continue;
+    const src = path.join(repoRoot, ent.name);
+    const dst = path.join(worktreePath, ent.name);
+    if (fs.existsSync(dst)) continue;
+    try {
+      // 仅同步确实被 git 忽略的本地 .env* 文件（已跟踪的 .env.example 等已有 git checkout 副本）
+      execFileSync('git', ['-C', repoRoot, 'check-ignore', '-q', ent.name], { stdio: 'ignore' });
+      const st = fs.statSync(src);
+      fs.copyFileSync(src, dst);
+      try { fs.chmodSync(dst, st.mode & 0o777); } catch { /* ignore */ }
+      synced.push(ent.name);
+    } catch { /* 非忽略文件或复制失败时静默跳过 */ }
+  }
+  return synced;
+}
+
 export function createTaskWorktree(repoDir, dataDir, taskId, runner = 'task') {
   const top = execFileSync('git', ['-C', repoDir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   const baseBranch = (() => {
@@ -204,7 +230,51 @@ export function createTaskWorktree(repoDir, dataDir, taskId, runner = 'task') {
   fs.mkdirSync(worktreesDir, { recursive: true, mode: 0o700 });
   const target = path.join(worktreesDir, `wt-${safeRunner}-${safeId}-${suffix}`);
   execFileSync('git', ['-C', top, 'worktree', 'add', '-b', branchName, target, 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  return { repoRoot: top, baseBranch, branchName, worktreePath: target, baseDirty };
+  const syncedEnvFiles = syncIgnoredEnvFiles(top, target);
+  return { repoRoot: top, baseBranch, branchName, worktreePath: target, baseDirty, syncedEnvFiles };
+}
+
+export function diffTaskWorktree(repoDir, worktreePath, branchName = '', baseBranch = '', { maxChars = 60000 } = {}) {
+  const info = inspectTaskWorktree(repoDir, worktreePath, branchName, baseBranch);
+  if (!info.exists) {
+    return { ok: false, exists: false, message: '独立 Worktree 目录不存在或已清理。' };
+  }
+  const sections = [];
+  if (info.diffStat) sections.push(`# 变更统计（${info.branchName} vs ${info.baseBranch}）\n\n\`\`\`text\n${info.diffStat}\n\`\`\``);
+  let rawDiff = '';
+  try {
+    const committed = info.aheadCommits > 0
+      ? execFileSync('git', ['-C', worktreePath, 'diff', `${info.baseBranch}...HEAD`], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+      : '';
+    const working = info.dirtyCount > 0
+      ? execFileSync('git', ['-C', worktreePath, 'diff', 'HEAD'], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+      : '';
+    rawDiff = [committed, working].filter(Boolean).join('\n');
+  } catch { /* ignore diff error */ }
+  const untracked = (() => {
+    try {
+      return execFileSync('git', ['-C', worktreePath, 'ls-files', '--others', '--exclude-standard'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+    } catch { return ''; }
+  })();
+  if (untracked) {
+    sections.push(`# 新增未跟踪文件\n\n\`\`\`text\n${untracked}\n\`\`\``);
+  }
+  const safeDiff = redactText(rawDiff);
+  const truncated = safeDiff.length > maxChars;
+  const clippedDiff = truncated ? safeDiff.slice(0, maxChars) : safeDiff;
+  if (clippedDiff) {
+    sections.push(`# 详细 Diff\n\n\`\`\`diff\n${clippedDiff}\n\`\`\``);
+  }
+  const text = sections.length ? sections.join('\n\n') : '当前 Worktree 暂无代码变更。';
+  return {
+    ok: true,
+    exists: true,
+    branchName: info.branchName,
+    baseBranch: info.baseBranch,
+    diffStat: info.diffStat,
+    text,
+    truncated
+  };
 }
 
 export function inspectTaskWorktree(repoDir, worktreePath, branchName = '', baseBranch = '') {

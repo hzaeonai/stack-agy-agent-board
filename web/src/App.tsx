@@ -432,6 +432,24 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
   const progress = s.phaseState?.checklist?.percent ?? s.progress;
   const phaseState = s.phaseState;
   const currentIntent = phaseState?.currentIntent || '';
+  const openWorktreeDiff = async (trigger: HTMLButtonElement) => {
+    if (wtBusy) return;
+    setWtBusy(true);
+    try {
+      const res = await callTool<{ ok?: boolean; text?: string; branchName?: string; truncated?: boolean; message?: string }>(
+        app, 'app_worktree_action', { runner: s.runner, id: s.id, action: 'diff' }
+      );
+      if (res.ok && res.text) {
+        openReader({ kind: 'reply', text: res.text, title: `${res.branchName || 'Worktree'} · ${t('worktreeDiff')}`, truncated: res.truncated }, trigger);
+      } else {
+        notify(res.message || t('noRecord'));
+      }
+    } catch (e) {
+      notify(errText(e));
+    } finally {
+      setWtBusy(false);
+    }
+  };
   const runWorktreeAction = async (action: 'merge' | 'cleanup', force = false) => {
     if (wtBusy) return;
     setWtBusy(true);
@@ -524,16 +542,21 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
                   {detail.worktreeStatus.dirtyCount > 0 ? ` · ${detail.worktreeStatus.dirtyCount} 未提交` : ''}
                 </span>
               </div>
-              {s.status !== 'running' && (
-                <div className="wt-bar-actions">
-                  <button type="button" className="btn small" disabled={wtBusy} onClick={() => void runWorktreeAction('merge')}>
-                    <GitBranch size={12} />{t('worktreeMerge')}
-                  </button>
-                  <button type="button" className="btn small subtle" disabled={wtBusy} onClick={() => void runWorktreeAction('cleanup')}>
-                    <Trash2 size={12} />{t('worktreeCleanup')}
-                  </button>
-                </div>
-              )}
+              <div className="wt-bar-actions">
+                <button type="button" className="btn small subtle" disabled={wtBusy} onClick={(e) => void openWorktreeDiff(e.currentTarget)}>
+                  <FileCode size={12} />{t('worktreeDiff')}
+                </button>
+                {s.status !== 'running' && (
+                  <>
+                    <button type="button" className="btn small" disabled={wtBusy} onClick={() => void runWorktreeAction('merge')}>
+                      <GitBranch size={12} />{t('worktreeMerge')}
+                    </button>
+                    <button type="button" className="btn small subtle" disabled={wtBusy} onClick={() => void runWorktreeAction('cleanup')}>
+                      <Trash2 size={12} />{t('worktreeCleanup')}
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           )}
           <div className="task-metrics">
