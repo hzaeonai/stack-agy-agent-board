@@ -145,7 +145,7 @@ export function getToolsList(lang = resolveLang()) {
     {
       name: 'dispatch_agent_task',
       title: '派发代理任务',
-      description: '向 Codex、OpenCode 或 Pi 派发异步任务（或传入 sessionId 续轮追问）。受环境变量权限档位与工作区白名单保护，返回 runner:id 供看板与 get_agent_task 追踪。',
+      description: '向 Codex、OpenCode 或 Pi 派发异步任务。同一任务续轮、追问或返工时，优先传 sessionId 或稳定 taskKey 自动复用会话（续轮/排队/纠偏），避免重复新开；确需另起新会话时传 forceNew=true。受环境变量权限档位与工作区白名单保护，返回 runner:id 供看板与 get_agent_task 追踪。',
       inputSchema: {
         type: 'object',
         required: ['prompt'],
@@ -154,6 +154,8 @@ export function getToolsList(lang = resolveLang()) {
           prompt: { type: 'string', maxLength: 24000, description: '给目标代理的任务指令' },
           cwd: { type: 'string', description: '可选，项目绝对路径；留空默认使用当前工作区' },
           sessionId: { type: 'string', description: '可选，续轮或追问已有任务时传入其会话 ID（建议使用 runner:id）' },
+          taskKey: { type: 'string', maxLength: 128, description: '可选，业务任务键（如 fix-login、pr-123）。同一执行器与工作目录下再次传相同 taskKey 时自动复用最近会话，无需手工记 sessionId' },
+          forceNew: { type: 'boolean', description: '可选，默认 false。为 true 时忽略 sessionId / taskKey 复用，强制新开会话（同时传 taskKey 时由新会话接管该键）' },
           mode: { type: 'string', enum: ['solo', 'parallel', 'review'], description: '可选，Codex 协作模式' },
           model: { type: 'string', description: '可选，指定模型名（Codex / OpenCode / Pi 均支持）；留空则沿用该执行器本机默认模型，绝不写死' },
           agent: { type: 'string', description: '可选，OpenCode 指定 Agent' },
@@ -364,6 +366,7 @@ function makePlaceholderSummary(row, active, stored = null) {
     finalMessage: '',
     lastAgentMessage: '',
     panelTask: true,
+    taskKey: row.task_key || '',
     unsupported: false,
     sizeBytes: 0
   };
@@ -533,6 +536,8 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     for (const r of targetRunners) {
       const drv = runners[r];
       if (!drv) continue;
+      const taskRows = controls?.listTaskRows(r) || [];
+      const taskKeyById = new Map(taskRows.filter((row) => row.task_key).map((row) => [row.id, row.task_key]));
       const list = drv.list({ days, dispatches: merged[r], onlyDispatched, query }) || [];
       for (const s of list) {
         const key = `${r}:${s.id}`;
@@ -542,16 +547,17 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
           ...s,
           runner: r,
           panelTask: panel[r].has(s.id),
+          ...(taskKeyById.get(s.id) ? { taskKey: taskKeyById.get(s.id) } : {}),
           dispatchedBy: s.dispatchedBy || (isDispatched ? 'antigravity' : 'local')
         }, taskStore, { drv, checkLiveProcess: ctx.checkLiveProcess });
         rows.push(enriched);
       }
       const q = String(query || '').trim().toLowerCase();
-      for (const row of controls?.listTaskRows(r) || []) {
+      for (const row of taskRows) {
         const key = `${r}:${row.id}`;
         if (seen.has(key)) continue;
         if (Date.now() - (row.created_at || 0) > days * 86400000) continue;
-        if (q && !`${row.title} ${row.cwd} ${row.id}`.toLowerCase().includes(q)) continue;
+        if (q && !`${row.title} ${row.cwd} ${row.id} ${row.task_key || ''}`.toLowerCase().includes(q)) continue;
         const stored = taskStore?.getSession(r, row.id) || null;
         rows.push(makePlaceholderSummary(row, Boolean(drv.isActive?.(row.id)), stored));
       }
@@ -602,18 +608,23 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     const prompt = typeof args?.prompt === 'string' ? args.prompt.trim() : '';
     if (!prompt) return { isError: true, content: [{ type: 'text', text: '请提供有效的任务指令（prompt）。' }] };
     const sessionId = typeof args?.sessionId === 'string' ? args.sessionId.trim() : '';
+    const taskKey = typeof args?.taskKey === 'string' ? args.taskKey.trim().slice(0, 128) : '';
+    const forceNew = Boolean(args?.forceNew);
+    const effectiveCwd = args?.cwd || defaultCwd;
     const options = {
       ...(args?.model ? { model: String(args.model) } : {}),
       ...(args?.agent ? { agent: String(args.agent) } : {}),
       ...(args?.thinking ? { thinking: String(args.thinking) } : {}),
-      ...(args?.worktree ? { worktree: true } : {})
+      ...(args?.worktree ? { worktree: true } : {}),
+      ...(taskKey ? { taskKey } : {})
     };
     try {
       let action = 'new';
       let targetRunner = runner;
       let targetId = '';
       let turn = '';
-      if (sessionId) {
+      let reuseSource = '';
+      if (!forceNew && sessionId) {
         const resolved = resolveTarget(sessionId, args?.runner);
         targetRunner = resolved.runner;
         targetId = resolved.id;
@@ -622,6 +633,19 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
         const ctrl = controls.state(targetRunner, targetId, detail);
         action = ctrl.action;
         turn = ctrl.turn;
+        reuseSource = 'sessionId';
+      } else if (!forceNew && taskKey) {
+        const matched = controls.findTaskByKey?.(runner, effectiveCwd, taskKey);
+        if (matched) {
+          targetRunner = matched.runner;
+          targetId = matched.id;
+          const drv = runners[targetRunner];
+          const detail = drv?.detail(targetId, { maxItems: 0 });
+          const ctrl = controls.state(targetRunner, targetId, detail);
+          action = ctrl.action;
+          turn = ctrl.turn;
+          reuseSource = 'taskKey';
+        }
       }
       const res = await controls.send({
         key: crypto.randomUUID(),
@@ -629,19 +653,35 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
         id: targetId,
         action,
         turn,
-        cwd: args?.cwd || defaultCwd,
+        cwd: effectiveCwd,
         text: prompt,
         mode: args?.mode || 'solo',
         options
       });
       const label = RUNNER_META[res.runner]?.label || res.runner;
       const rcptNote = res.receipt === 'assumed' ? '\n（回执为待对账状态，请稍后刷新确认）' : '';
+      const actionLabel = action === 'new'
+        ? '新任务'
+        : action === 'queue'
+          ? '排队下一轮'
+          : action === 'steer'
+            ? '本轮纠偏'
+            : '续轮';
+      const reuseNote = reuseSource === 'taskKey'
+        ? `按 taskKey 复用会话·${actionLabel}`
+        : actionLabel;
+      const keyLine = taskKey ? `\n任务键：${taskKey}` : '';
       return {
         content: [{
           type: 'text',
-          text: `已派发给 ${label}（${action === 'new' ? '新任务' : action === 'queue' ? '排队下一轮' : '续轮'}）\n会话 ID：${res.runner}:${res.id}\n工作目录：${args?.cwd || defaultCwd}\n权限档位：${effectiveSecurity.permissionMode}${rcptNote}\n可用 get_agent_task 查询进度或在「代理任务」面板查看实时日志。`
+          text: `已派发给 ${label}（${reuseNote}）\n会话 ID：${res.runner}:${res.id}${keyLine}\n工作目录：${effectiveCwd}\n权限档位：${effectiveSecurity.permissionMode}${rcptNote}\n可用 get_agent_task 查询进度或在「代理任务」面板查看实时日志。`
         }],
-        structuredContent: res
+        structuredContent: {
+          ...res,
+          reused: Boolean(reuseSource),
+          reuseSource: reuseSource || null,
+          ...(taskKey ? { taskKey } : {})
+        }
       };
     } catch (e) {
       return { isError: true, content: [{ type: 'text', text: `派发失败：${e.message}` }] };
@@ -673,8 +713,10 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
         return { isError: true, content: [{ type: 'text', text: `未找到会话：${runner}:${id}` }] };
       }
       const { merged, panel } = mergedDispatches();
+      const matchedTaskRow = controls?.listTaskRows(runner).find((r) => r.id === id);
       detail.summary = overlayTaskStoreSummary(detail.summary, taskStore, { drv, checkLiveProcess: ctx.checkLiveProcess });
       detail.summary.panelTask = panel[runner].has(id);
+      if (matchedTaskRow?.task_key) detail.summary.taskKey = matchedTaskRow.task_key;
       if (merged[runner].get(id)) detail.summary.title = merged[runner].get(id);
       return { content: [{ type: 'text', text: describeTask(detail) }] };
     } catch (e) {
@@ -723,9 +765,11 @@ export async function handleToolCall(name, args = {}, ctx = {}) {
     }
     if (!detail) return { isError: true, content: [{ type: 'text', text: `未找到会话：${runner}:${id}` }] };
     const isDispatched = Boolean(merged[runner]?.has(id));
+    const matchedTaskRow = controls?.listTaskRows(runner).find((r) => r.id === id);
     detail.summary = overlayTaskStoreSummary({
       ...detail.summary,
       runner,
+      ...(matchedTaskRow?.task_key ? { taskKey: matchedTaskRow.task_key } : {}),
       dispatchedBy: detail.summary.dispatchedBy || (isDispatched ? 'antigravity' : 'local')
     }, taskStore, { drv, checkLiveProcess: ctx.checkLiveProcess });
     detail.summary.panelTask = panel[runner].has(id);

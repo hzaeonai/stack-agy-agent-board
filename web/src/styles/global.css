@@ -1087,6 +1087,23 @@ input[type=checkbox] { accent-color: var(--accent); }
   color: #10a37f;
   flex-shrink: 0;
 }
+.task-key-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  font-family: var(--mono);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--accent);
+  flex-shrink: 0;
+}
 .intent-callout {
   margin: 12px 0 12px;
   padding: 10px 14px;

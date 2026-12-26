@@ -54,7 +54,7 @@
 - **继续用对话查**：把会话 ID 交给 `get_agent_task`，得到状态、耗时、轮次、Token 与缓存命中率、输出速率、最近动作、改动文件和最终回复；不传会话 ID 时返回最近 7 天的派发摘要，适合同时盯着几个任务。
 - **打开面板看**：`open_agent_board` 打开「代理任务」，或在侧栏 `aux_pane` / 整页 `global` 入口进入。左侧按执行器和状态筛选会话（自动关联面板派发与对话终端 `run_command` 发起的任务，含纯文本模式 `opencode run`），右侧在概览、执行日志、改动文件、任务信息之间切换；概览实时展示任务进度、轮次与步骤、上下文占比、缓存命中率与输出速率（`tok/s`），日志条目可展开命令、工具调用、子代理活动，改动文件可按 UTF-8 文本预览。
 
-两种入口读的是同一份日志。任务没跑完时，`dispatch_agent_task` 继续传入 `sessionId` 会把新指令排到下一轮；Codex 还能在本轮补充。任务已结束则续同一会话，不用重述上下文。Codex 的续轮会核对它当前最后一轮是否与看板记录一致，不一致时拒绝发送，以免接错上下文。
+两种入口读的是同一份日志。同一任务续轮或追问时，`dispatch_agent_task` 可传入 `sessionId`，或传入稳定的业务键 `taskKey`（同一执行器与工作目录下自动命中最近会话，无需手工记 ID；传 `forceNew: true` 可强制新开并接管该键）。任务没跑完时会自动排队到下一轮（Codex / Pi 还支持本轮纠偏），已结束则续同一会话，不用重述上下文。Codex 的续轮会核对它当前最后一轮是否与看板记录一致，不一致时拒绝发送，以免接错上下文。
 
 面板内部还有若干 `app_*` 工具，只对 UI 开放，不用于对话调用。
 
@@ -152,7 +152,7 @@ npm test
 | 工具 | 用途 | 关键参数 |
 | --- | --- | --- |
 | `open_agent_board` | 打开「代理任务」面板，可预选执行器或直接定位会话 | `runner`、`sessionId` |
-| `dispatch_agent_task` | 派发新任务或续轮，返回会话 ID | `prompt`（必填）、`runner`、`cwd`、`sessionId`、`model`、`mode`、`agent`、`thinking`、`worktree` |
+| `dispatch_agent_task` | 派发新任务或按 `sessionId` / `taskKey` 复用续轮，返回会话 ID | `prompt`（必填）、`runner`、`cwd`、`sessionId`、`taskKey`、`forceNew`、`model`、`mode`、`agent`、`thinking`、`worktree` |
 | `get_agent_task` | 查单条任务详情，或列出最近派发摘要 | `sessionId`（可带 `runner:` 前缀）、`runner`、`limit` |
 
 ## 开发

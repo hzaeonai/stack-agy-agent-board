@@ -28,6 +28,10 @@ function parseOptions(raw) {
   try { return JSON.parse(raw); } catch { return {}; }
 }
 
+function normTaskKey(raw) {
+  return typeof raw === 'string' ? raw.trim().slice(0, 128) : '';
+}
+
 export function createControls({
   dataDir,
   runners,
@@ -53,6 +57,7 @@ export function createControls({
       title TEXT NOT NULL,
       cwd TEXT NOT NULL,
       worktree_path TEXT NOT NULL DEFAULT '',
+      task_key TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(runner, id)
     );
@@ -90,10 +95,14 @@ export function createControls({
     "ALTER TABLE tasks ADD COLUMN worktree_path TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE tasks ADD COLUMN worktree_branch TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE tasks ADD COLUMN base_cwd TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE tasks ADD COLUMN task_key TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE commands ADD COLUMN receipt TEXT NOT NULL DEFAULT 'confirmed'"
   ]) {
     try { db.exec(sql); } catch { /* column already exists */ }
   }
+  try {
+    db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_lookup_key ON tasks(runner, task_key, created_at DESC)');
+  } catch { /* ignore index creation failure */ }
 
   function normRealpath(p) {
     if (!p || typeof p !== 'string') return '';
@@ -233,6 +242,33 @@ export function createControls({
     return runner
       ? db.prepare('SELECT * FROM tasks WHERE runner=? ORDER BY created_at DESC').all(runner)
       : db.prepare('SELECT * FROM tasks ORDER BY created_at DESC').all();
+  }
+
+  function findTaskByKey(runner, cwd, rawTaskKey) {
+    const key = normTaskKey(rawTaskKey);
+    if (!key || !isValidRunner(runner)) return null;
+    const drv = runners[runner];
+    const targetCwd = normRealpath(cwd || defaultCwd);
+    const rows = db.prepare(
+      'SELECT runner, id, title, cwd, base_cwd, worktree_path, task_key, created_at FROM tasks WHERE runner=? AND task_key=? ORDER BY created_at DESC, rowid DESC LIMIT 20'
+    ).all(runner, key);
+    for (const row of rows) {
+      if (drv?.validateId && !drv.validateId(row.id)) continue;
+      const rowBase = normRealpath(row.base_cwd || row.cwd);
+      const rowCwd = normRealpath(row.cwd);
+      if (rowBase === targetCwd || rowCwd === targetCwd) {
+        return {
+          runner: row.runner,
+          id: row.id,
+          title: row.title,
+          cwd: row.cwd,
+          baseCwd: row.base_cwd || '',
+          taskKey: row.task_key,
+          createdAt: row.created_at
+        };
+      }
+    }
+    return null;
   }
 
   function recordAgent(runner, parent, child, title, status, note) {
@@ -439,12 +475,13 @@ export function createControls({
         const rcpt = res.receipt === 'assumed' ? 'assumed' : 'confirmed';
         // FIX-22: assumed 一律落 uncertain，不得落 sent
         const cmdState = rcpt === 'confirmed' ? 'sent' : 'uncertain';
+        const taskKey = normTaskKey(options.taskKey);
         db.exec('BEGIN IMMEDIATE');
         try {
           db.prepare('UPDATE commands SET thread=?,pid=?,receipt=?,state=?,turn=?,error=? WHERE key=?')
             .run(id, res.pid || null, rcpt, cmdState, res.turn || '', rcpt === 'assumed' ? '回执待事件对账确认' : null, cmd.key);
-          db.prepare('INSERT OR REPLACE INTO tasks(runner,id,title,cwd,worktree_path,worktree_branch,base_cwd,created_at) VALUES(?,?,?,?,?,?,?,?)').run(
-            cmd.runner, id, taskTitle(cmd.text), execCwd, worktreePath, worktreeBranch, worktreePath ? baseCwd : '', Date.now()
+          db.prepare('INSERT OR REPLACE INTO tasks(runner,id,title,cwd,worktree_path,worktree_branch,base_cwd,task_key,created_at) VALUES(?,?,?,?,?,?,?,?,?)').run(
+            cmd.runner, id, taskTitle(cmd.text), execCwd, worktreePath, worktreeBranch, worktreePath ? baseCwd : '', taskKey, Date.now()
           );
           db.exec('COMMIT');
         } catch (e) { db.exec('ROLLBACK'); throw Object.assign(e, { uncertain: true }); }
@@ -489,8 +526,12 @@ export function createControls({
         res = await drv.continueThread({ id, cwd: execCwd, previous: cmd.previous, action: cmd.action, mode: cmd.mode, text: execText, key: cmd.key, options });
         const rcpt = res.receipt === 'assumed' ? 'assumed' : 'confirmed';
         const cmdState = rcpt === 'confirmed' ? 'sent' : 'uncertain';
+        const taskKey = normTaskKey(options.taskKey);
         db.prepare('UPDATE commands SET pid=?,receipt=?,state=?,turn=?,error=? WHERE key=?')
           .run(res.pid || null, rcpt, cmdState, res.turn || '', rcpt === 'assumed' ? '回执待事件对账确认' : null, cmd.key);
+        if (taskKey) {
+          db.prepare('UPDATE tasks SET task_key=? WHERE runner=? AND id=?').run(taskKey, cmd.runner, id);
+        }
         if (rcpt === 'confirmed') {
           ingestEvent({
             runner: cmd.runner,
@@ -506,8 +547,8 @@ export function createControls({
       const uncertain = sendingTurn && e.uncertain;
       const tid = id || e.threadId;
       if (uncertain && tid && cmd.action === 'new') {
-        db.prepare('INSERT OR IGNORE INTO tasks(runner,id,title,cwd,worktree_path,created_at) VALUES(?,?,?,?,?,?)').run(
-          cmd.runner, tid, taskTitle(cmd.text), execCwd, worktreePath, Date.now()
+        db.prepare('INSERT OR IGNORE INTO tasks(runner,id,title,cwd,worktree_path,task_key,created_at) VALUES(?,?,?,?,?,?,?)').run(
+          cmd.runner, tid, taskTitle(cmd.text), execCwd, worktreePath, normTaskKey(options.taskKey), Date.now()
         );
       }
       db.prepare('UPDATE commands SET state=?,error=? WHERE key=?').run(uncertain ? 'uncertain' : 'failed', String(e.message), cmd.key);
@@ -650,6 +691,7 @@ export function createControls({
     taskStore,
     tasks,
     listTaskRows,
+    findTaskByKey,
     checkCwdConflicts,
     listQueuedCwdTasks,
     withdrawQueued,

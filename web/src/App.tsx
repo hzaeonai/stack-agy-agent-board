@@ -133,6 +133,7 @@ function SessionCard({ s, active, onClick, now, t }: {
       <span className="session-foot">
         <span className={`runner-badge r-${s.runner || 'codex'}`}>{RUNNER_LABELS[s.runner || 'codex']}</span>
         {s.worktreeBranch && <span className="wt-pill" title={s.worktreeBranch}><GitBranch size={11} />WT</span>}
+        {s.taskKey && <span className="task-key-pill" title={`${t('taskKey')}: ${s.taskKey}`}>#{s.taskKey}</span>}
         <Folder size={12} /><span className="row-project">{s.project || '—'}</span>
         {s.status === 'running' && (s.phaseState?.checklist ? <span className="row-progress">{s.phaseState.checklist.percent}%</span>
           : s.progress != null && <span className="row-progress">{s.progress}%</span>)}
@@ -493,6 +494,7 @@ function SessionView({ app, id, t, lang, pollMs, visible, narrow, refreshKey, on
     [t('totalTokens'), totalTokens ?? t('noRecord')],
     [t('context'), context ? [[ctxTokens, ctxLimit].filter(Boolean).join(' / '), ctxSample].filter(Boolean).join(' · ') : t('noRecord')],
     [t('sourceLabel'), s.panelTask ? t('panel') : (s.source === 'exec' ? `${RUNNER_LABELS[s.runner || 'codex']} · ${t('srcLong_exec')}` : t(`srcLong_${s.source}` as MsgKey))],
+    ...(s.taskKey ? [[t('taskKey'), s.taskKey] as [string, string]] : []),
     [t('sessionId'), s.id]
   ];
   return (

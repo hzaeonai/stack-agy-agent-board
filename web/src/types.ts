@@ -71,7 +71,7 @@ export type SessionSummary = {
   cost?: number;
   context: { used: number; window: number | null; sampledAt: string } | null;
   compactions: number; steps?: number; lastActivity: string; lastActivitySeq?: number; finalMessage: string; lastAgentMessage: string;
-  panelTask?: boolean; finalTruncated?: boolean;
+  panelTask?: boolean; taskKey?: string; finalTruncated?: boolean;
   unsupported: boolean; sizeBytes: number;
 };
 

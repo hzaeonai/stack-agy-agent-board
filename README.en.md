@@ -54,7 +54,7 @@ Then pick either path:
 - **Stay in the chat**: pass the session ID to `get_agent_task` to read status, elapsed time, turns, token usage, cache hit rate, output speed, recent actions, changed files and the final reply. Without a session ID it returns a summary of dispatches from the last 7 days, which helps when several tasks run in parallel.
 - **Open the panel**: `open_agent_board` opens Agent Tasks, also reachable from an `aux_pane` side view or the `global` page. Filter sessions by runner and status on the left (automatically linking both panel dispatches and CLI tasks started via chat `run_command`, including plain-text `opencode run`), then switch between overview, execution log, changed files and task info on the right. The overview shows live progress, turns & steps, context window usage, cache hit rate and output speed (`tok/s`); log entries expand to commands, tool calls and sub-agent activity; changed files can be previewed as UTF-8 text.
 
-Both entry points read the same logs. While a task is running, calling `dispatch_agent_task` again with its `sessionId` queues the new instruction for the next turn, and Codex can take it mid-turn. If the task already finished, the same session resumes, so you do not restate context. Resuming a Codex session first checks that its latest turn still matches the board's record and refuses to send when it does not, so the instruction never lands in the wrong context.
+Both entry points read the same logs. To continue the same task without restating context, pass `sessionId` or a stable business `taskKey` to `dispatch_agent_task` (matching the latest session for the same runner and workspace automatically; pass `forceNew: true` to start fresh and rebind the key). While a task is running, follow-ups queue for the next turn (or steer mid-turn on Codex/Pi); once finished, the same session resumes. Resuming a Codex session first checks that its latest turn still matches the board's record and refuses to send when it does not, so the instruction never lands in the wrong context.
 
 The server also exposes several `app_*` tools reserved for the UI; they are not meant for chat calls.
 
@@ -152,7 +152,7 @@ There is no separate package-manager declaration, so npm commands are the suppor
 | Tool | Purpose | Key arguments |
 | --- | --- | --- |
 | `open_agent_board` | Open the Agent Tasks panel, optionally preselecting a runner or a session | `runner`, `sessionId` |
-| `dispatch_agent_task` | Start a task or continue a session, returns the session ID | `prompt` (required), `runner`, `cwd`, `sessionId`, `model`, `mode`, `agent`, `thinking`, `worktree` |
+| `dispatch_agent_task` | Start a task or reuse a session via `sessionId` / `taskKey`, returns the session ID | `prompt` (required), `runner`, `cwd`, `sessionId`, `taskKey`, `forceNew`, `model`, `mode`, `agent`, `thinking`, `worktree` |
 | `get_agent_task` | Read one task, or list recent dispatches | `sessionId` (a `runner:` prefix is allowed), `runner`, `limit` |
 
 ## Development
