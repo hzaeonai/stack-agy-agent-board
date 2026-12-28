@@ -136,7 +136,7 @@ export function getToolsList(lang = resolveLang()) {
         ui: { resourceUri: APP_RESOURCE_URI },
         'com.google.antigravity/ui': {
           entrypoints: [
-            { type: 'aux_pane', title },
+            { type: 'aux_pane', title, hideFloatingComposer: true },
             { type: 'global', title }
           ]
         }

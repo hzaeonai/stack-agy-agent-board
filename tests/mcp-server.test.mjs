@@ -47,6 +47,7 @@ test('MCP 协议端到端握手、工具清单与 UI 资源读取', async () => 
     const openTool = tools.find((t) => t.name === 'open_agent_board');
     assert.equal(openTool._meta.ui.resourceUri, APP_RESOURCE_URI);
     assert.equal(openTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
+    assert.equal(openTool._meta['com.google.antigravity/ui'].entrypoints[0].hideFloatingComposer, true);
 
     const resRead = await call(3, 'resources/read', { uri: APP_RESOURCE_URI });
     assert.equal(resRead.result.contents[0].mimeType, APP_MIME_TYPE);

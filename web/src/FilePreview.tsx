@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import * as Dialog from '@radix-ui/react-dialog';
-import { ArrowLeft, ChevronRight, Copy, FileCode, FileText, Folder, Image as ImageIcon, Maximize2, Minimize2, X } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Copy, ExternalLink, FileCode, FileText, Folder, Image as ImageIcon, Maximize2, Minimize2, X } from 'lucide-react';
 import { MarkdownText } from './ResultText';
-import { callTool } from './rpc';
+import { callTool, openFileInHostPane } from './rpc';
 import type { T } from './i18n';
 
 export type FileTarget = { path: string; replyLink?: true };
@@ -49,6 +49,7 @@ export function FilePreview({ app, id, target, t, copy, onBack, backLabel }: {
   const [mode, setMode] = useState<(typeof markdownModes)[number]>('previewRendered');
   const [zoomActual, setZoomActual] = useState(false);
   const [imgDim, setImgDim] = useState<{ w: number; h: number } | null>(null);
+  const [hostOpenHint, setHostOpenHint] = useState<'idle' | 'unsupported'>('idle');
   const scroll = useRef<HTMLDivElement>(null);
   const lineRef = useRef<HTMLSpanElement>(null);
 
@@ -119,6 +120,21 @@ export function FilePreview({ app, id, target, t, copy, onBack, backLabel }: {
         <Dialog.Title><HeaderIcon size={16}/>{headerTitle}</Dialog.Title>
         <p className="preview-path-line" title={currentPath} onClick={() => copy(currentPath)}>{currentPath}</p>
       </div>
+      {!isDir && (currentPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(currentPath)) && (
+        <button
+          type="button"
+          className="btn icon"
+          title={hostOpenHint === 'unsupported' ? '当前视图不支持宿主侧栏打开' : '在宿主侧栏打开文件'}
+          aria-label="在宿主侧栏打开文件"
+          onClick={() => {
+            void openFileInHostPane(app, currentPath).then((ok) => {
+              setHostOpenHint(ok ? 'idle' : 'unsupported');
+            });
+          }}
+        >
+          <ExternalLink size={15}/>
+        </button>
+      )}
       <button type="button" className="btn icon" title={t('copyPath')} aria-label={t('copyPath')} onClick={() => copy(currentPath)}><Copy size={15}/></button>
       <Dialog.Close className="btn icon" title={t('close')} aria-label={t('close')}><X size={17}/></Dialog.Close>
     </div>
