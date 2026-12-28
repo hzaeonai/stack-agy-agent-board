@@ -1,14 +1,42 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
-  <style>
-    .mark { stroke: #202124; }
-    @media (prefers-color-scheme: dark) {
-      .mark { stroke: #f3f4f6; }
-    }
-  </style>
-  <g class="mark" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M66 20 H36 C26 20 20 26 20 36 V92 C20 102 26 108 36 108 H92 C102 108 108 102 108 92 V62" />
-    <path d="M40 64 L54 77 L40 90" />
-    <path d="M64 64 L108 20" />
-    <path d="M82 20 H108 V46" />
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="ab-bg" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="52%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+    <linearGradient id="ab-sheen" x1="16" y1="12" x2="96" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="ab-card" x1="66" y1="32" x2="100" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0E7FF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- App Icon Base -->
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#ab-bg)"/>
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#ab-sheen)"/>
+  <rect x="13" y="13" width="102" height="102" rx="25" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="2"/>
+
+  <!-- Dispatch Routing Lines (Hub -> 3 Agent Lanes) -->
+  <path d="M46 64 H56 C61 64 62 61 62 56 V44 C62 40 64 38 68 38 H72" stroke="#C7D2FE" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+  <path d="M46 64 H72" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round"/>
+  <path d="M46 64 H56 C61 64 62 67 62 72 V84 C62 88 64 90 68 90 H72" stroke="#C7D2FE" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+
+  <!-- Left Orchestrator Hub Node -->
+  <circle cx="38" cy="64" r="14" fill="#FFFFFF" fill-opacity="0.2"/>
+  <circle cx="38" cy="64" r="9.5" fill="#FFFFFF"/>
+  <circle cx="38" cy="64" r="4" fill="#4F46E5"/>
+
+  <!-- Right 3 Parallel Agent Task Pills -->
+  <rect x="72" y="31" width="28" height="14" rx="7" fill="url(#ab-card)"/>
+  <circle cx="93" cy="38" r="3.6" fill="#34D399"/>
+
+  <rect x="72" y="57" width="28" height="14" rx="7" fill="url(#ab-card)"/>
+  <rect x="78" y="62.2" width="13" height="3.6" rx="1.8" fill="#6366F1" opacity="0.85"/>
+
+  <rect x="72" y="83" width="28" height="14" rx="7" fill="url(#ab-card)" opacity="0.9"/>
+  <rect x="78" y="88.2" width="10" height="3.6" rx="1.8" fill="#818CF8" opacity="0.85"/>
 </svg>
